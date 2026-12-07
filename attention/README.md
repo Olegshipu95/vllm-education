@@ -9,3 +9,4 @@
 | [RoPE — позиционная информация в Q и K](rope.md) | Как повороты Q и K кодируют относительную позицию, что хранится в KV-кэше и как RoPE используется в MLA. |
 | [Lightning Indexer и выбор top-k](lightning-indexer-top-k.md) | Causal-кандидаты, оценки индексатора и передача логических позиций в SparseFlashAttention. |
 | [Online softmax и FlashAttention](online-softmax-flash-attention.md) | Расчёт внимания по двум тайлам, обновление максимума и накопителей, связь с Vec1, MM2 и Vec2. |
+| [Какие столбцы обрабатывает attention](attention-columns-and-tp.md) | Входные компоненты, локальные Q-головы при TP, частичные произведения и строки sparse KV. |
