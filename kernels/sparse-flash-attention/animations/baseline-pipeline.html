@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SparseFlashAttention — пять стадий конвейера</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #172724;
+      --muted: #50615b;
+      --paper: #f5f6ef;
+      --surface: #fffefa;
+      --line: #d7ddd1;
+      --vector: #275b4a;
+      --vector-soft: #dcece3;
+      --cube: #344f75;
+      --cube-soft: #e2eaf5;
+      font: 16px/1.5 system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--paper); color: var(--ink); }
+    h1, h2, h3, p, dl, dd { margin: 0; }
+    h1 { font-size: clamp(2.15rem, 6vw, 4.1rem); line-height: 1.02; letter-spacing: -.055em; overflow-wrap: anywhere; }
+    h2 { font-size: clamp(1.25rem, 3vw, 1.6rem); letter-spacing: -.025em; }
+    h3 { font-size: 1rem; }
+    a { color: inherit; text-underline-offset: .22em; }
+    button, input { font: inherit; }
+    button { cursor: pointer; color: inherit; }
+    button:disabled { cursor: default; opacity: .53; }
+    :focus-visible { outline: 3px solid #916120; outline-offset: 3px; }
+    code, output, .tile-tag { font-family: ui-monospace, monospace; }
+    .wrap { max-width: 1160px; margin-inline: auto; padding-inline: clamp(1rem, 4vw, 2rem); }
+    header { background: var(--ink); color: #eef4ed; }
+    header .wrap { padding-block: 1.5rem 1.95rem; }
+    header nav { display: flex; flex-wrap: wrap; gap: .3rem 1.25rem; margin-bottom: 1rem; font-size: .9rem; }
+    header p { margin-top: .75rem; color: #c9d8cc; }
+    main { padding-block: 1rem 2rem; }
+    .panel { padding: clamp(.85rem, 2vw, 1.35rem); background: var(--surface); border: 1px solid var(--line); border-radius: .95rem; }
+    .intro, .explanation, .format, .buffer, .note { color: var(--muted); }
+    .intro { margin-top: .35rem; max-width: 77ch; }
+    .modes, .picker, .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+    .modes { margin-top: .9rem; }
+    .picker { margin-top: .65rem; }
+    .control, .mode, .pick {
+      border: 1px solid var(--line);
+      padding: .38rem .66rem;
+      background: var(--surface);
+      border-radius: .43rem;
+      min-height: 2.45rem;
+    }
+    .mode[aria-pressed="true"], #play { color: white; background: var(--vector); border-color: var(--vector); }
+    .pick { min-width: 3.65rem; font-size: .86rem; }
+    .pick[aria-pressed="true"] { border-color: var(--vector); box-shadow: inset 0 0 0 1px var(--vector); }
+    .controls { margin-top: .65rem; }
+    .controls output { margin-left: auto; font-size: .84rem; }
+    #progress { width: 100%; margin: .55rem 0 0; accent-color: var(--vector); }
+    .stages {
+      --stage-gap: .85rem;
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: var(--stage-gap);
+      list-style: none;
+      padding: 0;
+      margin: .6rem 0 .45rem;
+    }
+    .stage { position: relative; }
+    .stage:not(:last-child)::after {
+      content: "→";
+      position: absolute;
+      left: 100%;
+      width: var(--stage-gap);
+      top: 50%;
+      translate: 0 -50%;
+      text-align: center;
+      color: var(--muted);
+      font-size: .81rem;
+    }
+    .vector { --unit: var(--vector); --unit-soft: var(--vector-soft); }
+    .cube { --unit: var(--cube); --unit-soft: var(--cube-soft); }
+    .stage button {
+      width: 100%;
+      min-height: 5.3rem;
+      display: flex;
+      align-items: center;
+      flex-direction: column;
+      justify-content: center;
+      gap: .12rem;
+      padding: .27rem .08rem;
+      border: 1px solid var(--line);
+      border-radius: .6rem;
+      background: var(--paper);
+    }
+    .stage [data-active="true"] { border-color: var(--unit); background: var(--unit-soft); }
+    .stage [aria-current="step"] { box-shadow: inset 0 0 0 1px var(--unit); }
+    .stage-name { color: var(--unit); font-size: clamp(.76rem, 1.9vw, 1.13rem); font-weight: 750; }
+    .engine { font-size: .72rem; color: var(--muted); }
+    .stage-tile {
+      position: relative;
+      z-index: 1;
+      min-height: 1.2rem;
+      padding-inline: .27rem;
+      color: var(--tile-ink, var(--ink));
+      background: var(--tile-color, transparent);
+      border-radius: .26rem;
+      font-size: .72rem;
+    }
+    .summary { min-height: 2.9rem; padding: .52rem .7rem; border-radius: .5rem; border: 1px solid var(--line); background: var(--paper); }
+    .summary.ready { border-color: var(--vector); background: var(--vector-soft); }
+    .status-line { margin-top: .55rem; font-size: .88rem; color: var(--muted); }
+    .detail { margin-top: .8rem; padding-top: .8rem; border-top: 1px solid var(--line); }
+    .detail .explanation { margin-top: .18rem; }
+    .transform {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+      gap: .55rem;
+      align-items: stretch;
+      margin-top: .65rem;
+    }
+    .side { min-width: 0; border: 1px solid var(--line); border-radius: .6rem; padding: .55rem; }
+    .side.result { border-color: #9baa9d; background: #edf2e8; }
+    .side h3 { font-size: .85rem; margin-bottom: .35rem; }
+    .arrow { align-self: center; color: var(--vector); }
+    .tensors { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.3rem), 1fr)); gap: .35rem; }
+    .tensor {
+      display: grid;
+      align-content: start;
+      gap: .15rem;
+      padding: .45rem;
+      min-width: 0;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: .43rem;
+    }
+    .tensor dt { line-height: 1.24; font-size: .84rem; font-weight: 660; }
+    .tensor dd { overflow-wrap: anywhere; }
+    .format, .buffer { font: .73rem/1.4 ui-monospace, monospace; }
+    .swatch {
+      --shape-color: #4a7563;
+      display: grid;
+      gap: 2px;
+      grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+      max-width: 5.5rem;
+      margin-bottom: .16rem;
+      color: var(--shape-color);
+    }
+    .swatch span { height: .23rem; background: currentColor; border-radius: 1px; opacity: .43; }
+    .swatch span:nth-child(3n) { opacity: .74; }
+    .swatch.indices { --shape-color: #92723c; }
+    .swatch.scores { --shape-color: #45698f; }
+    .swatch.weights { --shape-color: #8b5a40; }
+    .swatch.output { --shape-color: #206344; }
+    .note { margin-top: .55rem; font-size: .88rem; }
+    .sources { margin-top: .9rem; font-size: .89rem; }
+    .sources summary { cursor: pointer; font-weight: 650; }
+    .sources p { margin-top: .45rem; }
+    [hidden] { display: none !important; }
+    @media (max-width: 520px) {
+      .stages { --stage-gap: .45rem; }
+      .stage:not(:last-child)::after { font-size: .65rem; }
+      .stage button { min-height: 4.75rem; }
+      .stage-name { font-size: .72rem; overflow-wrap: anywhere; }
+      .engine { font-size: .65rem; }
+      .controls output { margin-left: 0; }
+      .transform { gap: .27rem; }
+      .side { padding: .35rem; }
+    }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <nav aria-label="Раздел SparseFlashAttention">
+        <a href="../README.md">Раздел SparseFlashAttention</a>
+        <a href="baseline-before-pipeline.html">Предыдущая анимация · от батча до тайла</a>
+      </nav>
+      <h1>Пять стадий SparseFlashAttention</h1>
+      <p>BF16 MLA prefill в baseline vLLM Ascend v0.30.0</p>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript><p class="panel">Для воспроизведения включи JavaScript в браузере.</p></noscript>
+    <section class="panel" aria-labelledby="demo-title">
+      <h2 id="demo-title">Одна Q, четыре S2-тайла</h2>
+      <p class="intro">Возьмём <code>C0</code> из предыдущей анимации. У неё 8 локальных Q-голов и 2048 выбранных KV-строк. Один S2-тайл содержит до 512 строк. Здесь все четыре тайла полные.</p>
+      <div class="modes" role="group" aria-label="Режим анимации">
+        <button type="button" class="mode" data-mode="tile" aria-pressed="true">Путь одного тайла</button>
+        <button type="button" class="mode" data-mode="pipeline" aria-pressed="false">Четыре тайла в потоке</button>
+      </div>
+      <div class="picker" id="picker" role="group" aria-label="Выбрать тайл C0">
+        <button type="button" class="pick tile-tag" data-tile="0" aria-pressed="true">S2 0</button>
+        <button type="button" class="pick tile-tag" data-tile="1" aria-pressed="false">S2 1</button>
+        <button type="button" class="pick tile-tag" data-tile="2" aria-pressed="false">S2 2</button>
+        <button type="button" class="pick tile-tag" data-tile="3" aria-pressed="false">S2 3</button>
+      </div>
+      <p class="intro" id="mode-help"></p>
+      <div class="controls" aria-label="Управление воспроизведением">
+        <button type="button" class="control" id="prev">Назад</button>
+        <button type="button" class="control" id="next">Дальше</button>
+        <button type="button" class="control" id="play">Воспроизвести</button>
+        <button type="button" class="control" id="restart">С начала</button>
+        <output id="counter" for="progress"></output>
+      </div>
+      <input id="progress" type="range" min="0" max="4" value="0" step="1" aria-label="Шаг анимации">
+      <ol class="stages" id="stages" aria-label="Стадии конвейера"></ol>
+      <p class="summary" id="summary" role="status"></p>
+      <p class="status-line" id="output-state"></p>
+      <div class="detail" aria-labelledby="stage-title">
+        <h2 id="stage-title"></h2>
+        <p class="explanation" id="stage-explanation"></p>
+        <div class="transform">
+          <section class="side" aria-labelledby="inputs-title">
+            <h3 id="inputs-title">Вход стадии</h3>
+            <dl class="tensors" id="inputs"></dl>
+          </section>
+          <span class="arrow" aria-hidden="true">→</span>
+          <section class="side result" aria-labelledby="results-title">
+            <h3 id="results-title">Результат стадии</h3>
+            <dl class="tensors" id="results"></dl>
+          </section>
+        </div>
+        <p class="note" id="handoff"></p>
+        <p class="note" id="merge-kv-deep-dive" hidden><a href="baseline-merge-kv.html">Анимация MergeKv по шагам</a></p>
+        <p class="note" id="cube-deep-dive" hidden><a id="cube-animation" href="baseline-cube.html">Анимация Cube по шагам</a></p>
+      </div>
+    </section>
+    <details class="panel sources">
+      <summary>Как схема связана с кодом baseline</summary>
+      <p>На шаге <code>gloop</code> функция <code>PreloadPipeline</code> продвигает текущий тайл через MergeKv и MM1, предыдущий через Vec1 и MM2, а тайл двумя шагами раньше через Vec2. Когда новые тайлы закончились, два дополнительных вызова завершают поданную работу. Если на том же блоке есть следующая Q, её ранние стадии уже могут выполняться рядом с поздними стадиями предыдущей Q.</p>
+      <p>На схеме показан порядок работ и их зависимости. Длительности шагов условны. Формы тензоров логические, а рисунки показывают тип данных схематично.</p>
+      <p><a href="../reading-the-code.md">Код baseline и точки синхронизации</a></p>
+    </details>
+  </main>
+  <script>
+    "use strict";
+
+    const $ = (id) => document.getElementById(id);
+    const tileSize = 512;
+    const tileColors = [
+      { background: "#f4d2a3", text: "#4b280c" },
+      { background: "#cde8ed", text: "#203f47" },
+      { background: "#e5dcf4", text: "#403253" },
+      { background: "#e5e9b9", text: "#35401c" }
+    ];
+    const tileCount = tileColors.length;
+    const lastTile = tileCount - 1;
+    const kvLatent = { name: "Латентные строки K/V", shape: "[512, 512] · BF16", buffer: "kvMergeGm", kind: "matrix" };
+    const kvRope = { name: "Позиционные строки K", shape: "[512, 64] · BF16", buffer: "kvMergeGm", kind: "matrix" };
+    const scores = { name: "Оценки внимания", shape: "[8, 512] · FP32", buffer: "mm1ResGm", kind: "scores" };
+    const weights = { name: "Рабочие веса тайла", shape: "[8, 512] · BF16", buffer: "vec1ResGm", kind: "weights" };
+    const sums = { name: "Знаменатели softmax", shape: "[8] · FP32", buffer: "локально у Vector", kind: "row" };
+    const accum = { name: "Накопленные вклады V", shape: "[8, 512] · FP32", buffer: "mm2ResGm", kind: "matrix" };
+    const result = { name: "Результат C0", shape: "[8, 512] · BF16", buffer: "attentionOut", kind: "output" };
+
+    const stages = [
+      {
+        name: "MergeKv", unit: "Vector", delay: 0,
+        action: "Собирает выбранные строки KV",
+        explain: "Vector по sparse-индексам и block_table находит строки KV-кэша и укладывает их подряд в рабочий буфер.",
+        inputs: (tile) => [
+          { name: "Порция sparse-списка C0", shape: `Позиции ${tile * tileSize}–${(tile + 1) * tileSize - 1}`, kind: "indices" },
+          { name: "Постраничный KV-кэш", buffer: "key, key_rope и block_table", kind: "matrix" }
+        ],
+        results: () => [kvLatent, kvRope],
+        handoff: "ID 6 сообщает Cube, что собранный KV готов для MM1."
+      },
+      {
+        name: "MM1", unit: "Cube", delay: 0,
+        action: "Считает оценки внимания",
+        explain: "Cube сравнивает каждую из восьми голов Q с каждой выбранной K-строкой. Оценка складывается из латентного и позиционного скалярных произведений.",
+        inputs: () => [
+          { name: "Головы C0", shape: "[8, 512] и [8, 64] · BF16", buffer: "query и query_rope", kind: "matrix" },
+          kvLatent, kvRope
+        ],
+        results: () => [scores],
+        handoff: "ID 7 сообщает Vector, что оценки готовы для Vec1."
+      },
+      {
+        name: "Vec1", unit: "Vector", delay: 1,
+        action: "Готовит веса для MM2",
+        explain: "Vector масштабирует оценки и обновляет максимум и сумму online softmax по уже обработанной части C0. Если масштаб меняется, Vec1 пересчитывает масштаб накопленных вкладов.",
+        inputs: (tile) => [
+          scores,
+          ...(tile > 0 ? [{ name: "Состояние после предыдущих тайлов", buffer: "максимум, сумма и накопитель", kind: "row" }] : [])
+        ],
+        results: () => [weights, sums],
+        handoff: "ID 8 открывает Cube чтение весов. ID 5 разрешает запись в подготовленный накопитель."
+      },
+      {
+        name: "MM2", unit: "Cube", delay: 1,
+        action: "Добавляет вклад тайла в C0",
+        explain: "Cube умножает веса на латентные строки. Здесь латентные строки из MergeKv выступают как V. Вклад добавляется в общий накопитель C0.",
+        inputs: () => [weights, kvLatent],
+        results: (tile) => [{ ...accum, name: `Накопитель после ${tile + 1} из ${tileCount} тайлов` }],
+        handoff: "ID 9 сообщает Vector, что вклад тайла записан и Vec2 может продолжить."
+      },
+      {
+        name: "Vec2", unit: "Vector", delay: 2,
+        action: "Завершает Q на последнем тайле",
+        explain: (tile) => tile === lastTile
+          ? "Все четыре вклада уже в накопителе. Vector делит каждую строку накопителя на её итоговый знаменатель и записывает выход C0 в BF16."
+          : "Vector дожидается ID 9 и проверяет номер тайла. Его вклад уже в накопителе, а строка выхода будет записана после последнего тайла.",
+        inputs: (tile) => tile === lastTile
+          ? [accum, { ...sums, name: "Итоговые знаменатели" }]
+          : [{ name: "Вклад тайла готов", buffer: "ID 9 и номер S2", kind: "row" }],
+        results: (tile) => tile === lastTile
+          ? [result]
+          : [{ name: "Накопление продолжается", buffer: "attentionOut ждёт последний S2" }],
+        handoff: "У одной Q одна готовая строка выхода, даже когда её KV разбиты на несколько тайлов."
+      }
+    ];
+    const maxPipelineStep = lastTile + stages.at(-1).delay;
+    let mode = "tile";
+    let selectedTile = 0;
+    let step = 0;
+    let focus = 0;
+    let timer = null;
+    const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+    const stageList = $("stages");
+    stageList.innerHTML = stages.map(({ name, unit }, index) => `
+      <li class="stage ${unit.toLowerCase()}">
+        <button type="button" data-index="${index}">
+          <span class="stage-name">${name}</span>
+          <span class="engine">${unit}</span>
+          <span class="stage-tile tile-tag"></span>
+        </button>
+      </li>`).join("");
+    const stageButtons = Array.from(stageList.querySelectorAll("button"));
+    const tileTags = Array.from(stageList.querySelectorAll(".stage-tile"));
+
+    function assignments() {
+      if (mode === "tile") return stages.map((_, index) => index === step ? selectedTile : null);
+      return stages.map(({ delay }) => {
+        const tile = step - delay;
+        return tile >= 0 && tile < tileCount ? tile : null;
+      });
+    }
+
+    function setColor(element, tile) {
+      const color = tileColors[tile];
+      element.style.setProperty("--tile-color", color?.background ?? "transparent");
+      element.style.setProperty("--tile-ink", color?.text ?? "inherit");
+    }
+
+    function drawStages(active, animate) {
+      const starts = animate && !reducedMotion.matches
+        ? tileTags.map((tag, index) => ({ index, tile: tag.dataset.tile, rect: tag.getBoundingClientRect() }))
+        : [];
+      for (const [index, button] of stageButtons.entries()) {
+        const tile = active[index];
+        const tag = tileTags[index];
+        tag.getAnimations().forEach((animation) => animation.cancel());
+        button.dataset.active = tile !== null;
+        if (index === focus && tile !== null) button.setAttribute("aria-current", "step");
+        else button.removeAttribute("aria-current");
+        button.disabled = mode === "pipeline" && tile === null;
+        button.setAttribute("aria-label", `${stages[index].name} · ${stages[index].unit}${tile === null ? "" : ` · S2 ${tile}`}`);
+        tag.textContent = tile === null ? (mode === "pipeline" ? "—" : "") : `S2 ${tile}`;
+        tag.dataset.tile = tile ?? "";
+        setColor(tag, tile);
+      }
+
+      if (starts.length === 0) return;
+      for (const [index, tag] of tileTags.entries()) {
+        const tile = active[index];
+        if (tile === null) continue;
+        const origins = starts.filter(({ tile: previous }) => previous === String(tile));
+        const origin = origins.reduce((nearest, location) =>
+          !nearest || Math.abs(location.index - index) < Math.abs(nearest.index - index) ? location : nearest, null
+        );
+        const destination = tag.getBoundingClientRect();
+        const distance = origin
+          ? origin.rect.left + origin.rect.width / 2 - destination.left - destination.width / 2
+          : 0;
+        tag.animate([
+          { transform: `translateX(${distance}px)`, opacity: origin ? .72 : 0 },
+          { transform: "translateX(0)", opacity: 1 }
+        ], { duration: 460, easing: "ease-out" });
+      }
+    }
+
+    function drawTensors(id, tensors) {
+      $(id).replaceChildren(...tensors.map(({ name, shape, buffer, kind }) => {
+        const card = document.createElement("div");
+        card.className = "tensor";
+        const title = document.createElement("dt");
+        title.textContent = name;
+        card.append(title);
+        if (kind) {
+          const columns = kind === "row" || kind === "indices" ? 8 : 10;
+          const rows = kind === "row" || kind === "indices" ? 1 : 3;
+          const preview = document.createElement("dd");
+          preview.className = `swatch ${kind}`;
+          preview.style.setProperty("--columns", columns);
+          preview.setAttribute("aria-hidden", "true");
+          for (let i = 0; i < columns * rows; i++) preview.append(document.createElement("span"));
+          card.append(preview);
+        }
+        for (const [value, className] of [[shape, "format"], [buffer, "buffer"]]) {
+          if (!value) continue;
+          const line = document.createElement("dd");
+          line.className = className;
+          line.textContent = value;
+          card.append(line);
+        }
+        return card;
+      }));
+    }
+
+    function drawSummary(active) {
+      const writesOutput = active.at(-1) === lastTile;
+      let text;
+      if (mode === "tile") {
+        text = `S2 ${selectedTile} · ${stages[focus].name} · ${stages[focus].action}`;
+      } else {
+        const groups = [
+          [active[0], "MergeKv и MM1"],
+          [active[2], "Vec1 и MM2"],
+          [active[4], "Vec2"]
+        ];
+        const scheduled = groups.filter(([tile]) => tile !== null).map(
+          ([tile, names]) => `S2 ${tile} → ${names}`
+        );
+        if (step > lastTile) scheduled.push("Новых тайлов нет");
+        text = [`gloop ${step}`, ...scheduled].join(" · ");
+      }
+      $("summary").textContent = text;
+      $("summary").classList.toggle("ready", writesOutput);
+      $("output-state").textContent = writesOutput
+        ? "Готово · Vec2 записывает attentionOut для C0."
+        : "attentionOut для C0 ждёт Vec2 последнего тайла.";
+    }
+
+    function render(animate = false) {
+      const active = assignments();
+      if (mode === "tile") focus = step;
+      else if (active[focus] === null) focus = active.findIndex((tile) => tile !== null);
+
+      drawStages(active, animate);
+      drawSummary(active);
+      const stage = stages[focus];
+      const tile = active[focus];
+      $("stage-title").textContent = `${stage.name} · ${stage.action} · S2 ${tile}`;
+      $("stage-explanation").textContent = typeof stage.explain === "function" ? stage.explain(tile) : stage.explain;
+      drawTensors("inputs", stage.inputs(tile));
+      drawTensors("results", stage.results(tile));
+      $("handoff").textContent = stage.handoff;
+      $("merge-kv-deep-dive").hidden = focus !== 0;
+      $("cube-deep-dive").hidden = stage.unit !== "Cube";
+      if (stage.unit === "Cube") $("cube-animation").href = `baseline-cube.html#${stage.name.toLowerCase()}`;
+
+      $("picker").hidden = mode === "pipeline";
+      $("mode-help").textContent = mode === "tile"
+        ? "Выбери тайл и проследи, как меняются его данные на каждой стадии."
+        : "Один шаг соответствует вызову PreloadPipeline. Подсветка показывает назначенные работы. Нажми активную стадию, чтобы раскрыть её вход и результат.";
+      for (const button of document.querySelectorAll(".mode")) {
+        button.setAttribute("aria-pressed", button.dataset.mode === mode);
+      }
+      for (const button of $("picker").children) {
+        const index = Number(button.dataset.tile);
+        button.setAttribute("aria-pressed", index === selectedTile);
+      }
+      $("progress").max = maxStep();
+      $("progress").value = step;
+      $("progress").setAttribute("aria-valuetext", `Шаг ${step + 1} из ${maxStep() + 1}`);
+      $("counter").textContent = `Шаг ${step + 1} / ${maxStep() + 1}`;
+      $("prev").disabled = step === 0;
+      $("next").disabled = step === maxStep();
+      $("play").textContent = timer === null ? "Воспроизвести" : "Пауза";
+    }
+
+    function maxStep() {
+      return mode === "tile" ? stages.length - 1 : maxPipelineStep;
+    }
+
+    function stopPlayback() {
+      clearInterval(timer);
+      timer = null;
+    }
+
+    function seek(index, animate = true) {
+      stopPlayback();
+      step = Math.max(0, Math.min(index, maxStep()));
+      render(animate);
+    }
+
+    for (const button of document.querySelectorAll(".mode")) {
+      button.addEventListener("click", () => {
+        if (mode === button.dataset.mode) return;
+        mode = button.dataset.mode;
+        focus = 0;
+        seek(0, false);
+      });
+    }
+    for (const button of $("picker").children) {
+      button.addEventListener("click", () => {
+        selectedTile = Number(button.dataset.tile);
+        seek(0, false);
+      });
+    }
+    for (const [index, button] of stageButtons.entries()) {
+      button.addEventListener("click", () => {
+        if (mode === "tile") seek(index);
+        else {
+          stopPlayback();
+          focus = index;
+          render();
+        }
+      });
+    }
+    $("prev").addEventListener("click", () => seek(step - 1));
+    $("next").addEventListener("click", () => seek(step + 1));
+    $("restart").addEventListener("click", () => seek(0));
+    $("progress").addEventListener("input", (event) => seek(Number(event.target.value)));
+    $("play").addEventListener("click", () => {
+      if (timer !== null) {
+        stopPlayback();
+      } else {
+        if (step === maxStep()) step = 0;
+        timer = setInterval(() => {
+          step += 1;
+          if (step === maxStep()) stopPlayback();
+          render(true);
+        }, 2200);
+      }
+      render();
+    });
+
+    render();
+  </script>
+</body>
+</html>

@@ -1,0 +1,518 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cube в SparseFlashAttention — MM1, MM2 и слоты KV</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #172724; --muted: #4a6057; --paper: #f5f6ef; --surface: #fffefa; --line: #d7ddd1;
+      --cube: #344f75; --blue: #e2ebf6; --green: #275b4a; --mint: #deede3; --latent: #92bdd7; --rope: #e5ba86;
+      font: 16px/1.49 system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--paper); color: var(--ink); }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: clamp(2.15rem, 6vw, 4rem); line-height: 1.05; letter-spacing: -.05em; }
+    h2 { font-size: 1.42rem; letter-spacing: -.02em; }
+    h3 { font-size: 1rem; }
+    a { color: inherit; text-underline-offset: .22em; }
+    button, input { font: inherit; }
+    button { cursor: pointer; color: inherit; }
+    button:disabled { cursor: default; opacity: .48; }
+    code, output, .mono { font-family: ui-monospace, monospace; }
+    :focus-visible { outline: 3px solid #916120; outline-offset: 3px; }
+    .wrap { max-width: 1160px; margin-inline: auto; padding-inline: clamp(1rem, 4vw, 2rem); }
+    header { background: var(--ink); color: #eef4ed; }
+    header .wrap { padding-block: 1.25rem 1.7rem; }
+    nav { display: flex; flex-wrap: wrap; gap: .3rem 1.15rem; margin-bottom: .85rem; font-size: .9rem; }
+    header p { margin-top: .6rem; color: #c9d8cc; }
+    main { padding-block: 1rem 2rem; }
+    .panel { padding: clamp(.85rem, 2vw, 1.35rem); background: var(--surface); border: 1px solid var(--line); border-radius: .95rem; }
+    .intro, .small, .muted, .buffer p { color: var(--muted); }
+    .intro { margin-top: .28rem; max-width: 86ch; }
+    .small { font-size: .85rem; }
+    .modes, .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin-top: .7rem; }
+    .mode, .control, .phase button, .stripe-buttons button, .slice {
+      border: 1px solid var(--line); border-radius: .43rem; background: var(--paper);
+    }
+    .mode, .control { min-height: 2.45rem; padding: .35rem .66rem; }
+    .mode[aria-pressed="true"], #play { color: white; background: var(--cube); border-color: var(--cube); }
+    #counter { margin-left: auto; font-size: .84rem; }
+    #progress { width: 100%; margin: .55rem 0 0; accent-color: var(--cube); }
+    .flow { position: relative; margin: .35rem 0 .62rem; padding-top: 1.24rem; }
+    .phases { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .43rem; list-style: none; padding: 0; margin: 0; }
+    .phase { position: relative; }
+    .phase:not(:last-child)::after { content: "›"; position: absolute; top: 50%; left: 100%; translate: 0 -50%; width: .43rem; text-align: center; color: var(--muted); }
+    .phase button { width: 100%; min-height: 2.45rem; padding: .2rem .08rem; line-height: 1.2; font-size: clamp(.69rem, 1.6vw, .89rem); overflow-wrap: anywhere; }
+    .phase [aria-current="step"] { color: white; background: var(--cube); border-color: var(--cube); }
+    #signal { position: absolute; top: 0; left: 0; translate: -50% 0; opacity: 0; z-index: 1; pointer-events: none; padding: .04rem .31rem; border-radius: .3rem; background: #f3d09e; color: #3a250f; font: .72rem/1.25 ui-monospace, monospace; white-space: nowrap; }
+    .frame { background: var(--blue); border-left: 3px solid var(--cube); border-radius: .4rem; padding: .5rem .7rem; }
+    .frame p { margin-top: .14rem; }
+    .work { display: grid; grid-template-columns: minmax(0, 1.04fr) minmax(0, .96fr); gap: .8rem; margin-top: .8rem; }
+    .board { min-width: 0; border: 1px solid var(--line); border-radius: .63rem; padding: .62rem; }
+    .board > p { margin-top: .26rem; }
+    .stripe-buttons, .matrix { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .19rem; margin-top: .42rem; }
+    .stripe-buttons button { padding: .26rem .08rem; font-size: .79rem; }
+    .stripe-buttons [aria-pressed="true"] { border-color: var(--cube); box-shadow: inset 0 0 0 1px var(--cube); }
+    .matrix i { display: block; position: relative; height: .46rem; background: var(--paper); border-radius: .13rem; }
+    .matrix i.current { background: var(--blue); }
+    .matrix i.written { background: #6d957c; }
+    .matrix i.sample::after { content: ""; position: absolute; left: 13.3%; top: 50%; translate: 0 -50%; width: .42rem; height: .42rem; border-radius: 50%; background: #ac6720; }
+    .groups { display: grid; grid-template-columns: 1fr 1fr; gap: .37rem; margin-top: .5rem; }
+    .group { min-width: 0; border: 1px solid var(--line); border-radius: .37rem; padding: .35rem; }
+    .group.current { border-color: var(--cube); background: var(--blue); }
+    .group-label { font-size: .78rem; }
+    .slices { display: grid; grid-template-columns: repeat(var(--count), minmax(0, 1fr)); gap: .18rem; margin-top: .24rem; }
+    .slice { min-height: 1.95rem; padding: .15rem 0; font-size: .74rem; }
+    .slice.part { background: var(--mint); }
+    .slice[aria-current="step"] { border-color: var(--cube); background: var(--cube); color: white; }
+    .components { display: flex; flex-wrap: wrap; gap: .2rem; margin-top: .25rem; }
+    .components span { padding: .1rem .24rem; border-radius: .21rem; font-size: .71rem; background: var(--latent); }
+    .components .rope { background: var(--rope); }
+    .buffers { display: grid; grid-template-columns: 1fr 1fr; gap: .34rem; margin-top: .48rem; }
+    .buffer { min-width: 0; padding: .35rem .42rem; border: 1px solid var(--line); border-radius: .37rem; }
+    .buffer.active { border-color: var(--cube); background: var(--blue); }
+    .buffer p { font-size: .76rem; overflow-wrap: anywhere; }
+    .nz-demo { margin-top: .48rem; }
+    .nz-strip { display: grid; grid-template-columns: repeat(18, minmax(0, 1fr)); gap: .12rem; margin: .25rem 0; }
+    .nz-strip span { height: .64rem; background: var(--latent); border-radius: .13rem; }
+    .nz-strip .rope { background: var(--rope); }
+    .nz-strip .selected { outline: 1px solid var(--ink); outline-offset: -1px; }
+    .nz-strip.restricted span:not(.selected) { opacity: .43; }
+    .focus { padding: .42rem; margin-top: .44rem; border-radius: .38rem; background: var(--paper); font-size: .83rem; }
+    .ready { border-left-color: var(--green); background: var(--mint); }
+    .slots { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .4rem; margin-top: .6rem; }
+    .slot { padding: .44rem; border: 1px solid var(--line); border-radius: .45rem; min-width: 0; }
+    .slot.new { background: var(--mint); border-color: var(--green); }
+    .slot.released { background: var(--blue); border-color: var(--cube); }
+    .slot p { font-size: .78rem; overflow-wrap: anywhere; }
+    .slot-layout { display: flex; gap: .18rem; margin-top: .3rem; }
+    .slot-layout span { flex: 8; padding: .12rem .19rem; background: var(--latent); border-radius: .2rem; font-size: .7rem; }
+    .slot-layout span:last-child { flex: 1; background: var(--rope); }
+    .jobs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .4rem; margin-top: .55rem; }
+    .jobs .slot { background: var(--paper); }
+    .notes { margin-top: .8rem; }
+    .notes summary { cursor: pointer; font-weight: 650; }
+    .notes p { margin-top: .43rem; }
+    .nz-table { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .38rem; margin-top: .48rem; }
+    [hidden] { display: none !important; }
+    @media (max-width: 720px) { .work { grid-template-columns: 1fr; } }
+    @media (max-width: 480px) {
+      .jobs { grid-template-columns: 1fr; }
+      .slots { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      #counter { margin-left: 0; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <nav aria-label="Раздел SparseFlashAttention">
+        <a href="../README.md">Раздел SparseFlashAttention</a>
+        <a href="baseline-pipeline.html">Пять стадий конвейера</a>
+        <a href="baseline-merge-kv.html">Анимация MergeKv</a>
+      </nav>
+      <h1>Как работает Cube</h1>
+      <p>Один AIC · BF16 MLA prefill · baseline vLLM Ascend v0.30.0</p>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript><p class="panel">Для воспроизведения включи JavaScript в браузере.</p></noscript>
+    <section class="panel" aria-labelledby="mode-title">
+      <h2 id="mode-title"></h2>
+      <p class="intro" id="intro"></p>
+      <div class="modes" role="group" aria-label="Режим анимации">
+        <button type="button" class="mode" data-mode="mm1">MM1 · оценки</button>
+        <button type="button" class="mode" data-mode="mm2">MM2 · вклад V</button>
+        <button type="button" class="mode" data-mode="slots">Слоты GM</button>
+      </div>
+      <div class="controls" aria-label="Управление воспроизведением">
+        <button type="button" class="control" id="prev">Назад</button>
+        <button type="button" class="control" id="next">Дальше</button>
+        <button type="button" class="control" id="play">Воспроизвести</button>
+        <button type="button" class="control" id="restart">С начала</button>
+        <output id="counter" for="progress"></output>
+      </div>
+      <input id="progress" type="range" min="0" value="0" step="1" aria-label="Шаг анимации">
+      <div class="flow" id="flow">
+        <ol class="phases" id="phases" aria-label="Путь данных Cube"></ol>
+        <span id="signal" aria-hidden="true"></span>
+      </div>
+      <div class="frame" id="frame" role="status" aria-atomic="true">
+        <h3 id="frame-title"></h3>
+        <p id="frame-text"></p>
+      </div>
+      <div class="work" id="matrix-work">
+        <section class="board" aria-labelledby="out-title">
+          <h3 id="out-title"></h3>
+          <p class="small" id="out-axis"></p>
+          <p class="small">Нажми диапазон для перехода к полосе или выбери срез внутри фрагмента L1.</p>
+          <div class="stripe-buttons" id="stripes" role="group" aria-label="Выбрать полосу nL1"></div>
+          <div class="matrix" id="matrix" aria-hidden="true"></div>
+          <p class="small" id="written"></p>
+          <div class="groups" id="groups" aria-label="Два фрагмента L1 и срезы Mmad"></div>
+          <p class="small" id="loop-info"></p>
+        </section>
+        <section class="board" aria-labelledby="buffers-title">
+          <h3 id="buffers-title">Что лежит в локальной памяти AIC</h3>
+          <div class="buffers" id="buffers"></div>
+          <div class="nz-demo" id="nz-demo" hidden>
+            <strong>L1 K · 18 групп NZ</strong>
+            <div class="nz-strip" id="nz-strip" aria-hidden="true"></div>
+            <p class="small" id="nz-legend"></p>
+            <p class="small" id="nz-offsets" hidden></p>
+          </div>
+          <p class="focus" id="sample"></p>
+        </section>
+      </div>
+      <section id="slot-work" hidden aria-labelledby="slot-title">
+        <h3 id="slot-title" class="intro">Четыре места в kvMergeGm</h3>
+        <div class="slots" id="slots"></div>
+        <div class="jobs" id="jobs"></div>
+        <p class="small intro">Состояние слотов показано после работ шага. Внутри шага стадии соблюдают зависимости по сигналам.</p>
+      </section>
+    </section>
+    <details class="panel notes" id="layout-notes">
+      <summary>MM1 · как уложены Q и K в L1</summary>
+      <div class="nz-table">
+        <div class="buffer"><strong>Конец первого слота Q</strong><div class="components"><span>латент 0–255</span><span class="rope">RoPE 0–31</span></div></div>
+        <div class="buffer"><strong>Начало второго слота Q</strong><div class="components"><span class="rope">RoPE 32–63</span><span>латент 256–511</span></div></div>
+      </div>
+      <p>Одна команда копирует все 64 RoPE-компоненты Q через границу двух соседних слотов. Первый фрагмент выровнен к концу своего слота, второй начинается с оставшихся 32 RoPE-компонент. Позже в него дописывается вторая половина латента. Каждый фрагмент Q использует 9 КиБ адресного пространства из-за шага 16 строк по оси голов.</p>
+      <p>В L1 данные лежат в NZ. У фрагмента K <code>[128, 288]</code> 18 групп по 16 компонент. Каждая группа содержит 16 компонент всех 128 строк и занимает 4096 Б. Поэтому срез 96 компонент для L0B — шесть соседних групп, 24 КиБ. В схеме показаны логические формы и порядок фрагментов.</p>
+      <p>GM хранит четыре тайла KV по 576 КиБ на блок. В L1 код резервирует четыре места для Q/весов и три для K/V, каждое по 72 КиБ. В L0A и L0B по два места по 32 КиБ, в L0C — два по 64 КиБ. Эти области выделяются и переиспользуются самим кодом.</p>
+    </details>
+    <details class="panel notes">
+      <summary>Следующая Q и граница вызова</summary>
+      <p>Внутри одного вызова номер S2 начинается заново для каждой Q, а <code>gloop</code> растёт через все Q данного блока. В новом вызове SFA <code>gloop</code> снова начинается с нуля и Cube выдаёт четыре начальных разрешения ID 3. KV-кэш модели <code>key</code> и <code>key_rope</code> сохраняет историю, а рабочие слоты <code>kvMergeGm</code> заполняются заново.</p>
+      <p><a href="../mm1.md">Подробный конспект MM1 и строки кода</a> · <a href="../mm2.md">Подробный конспект MM2 и строки кода</a></p>
+    </details>
+  </main>
+  <script>
+    "use strict";
+    const $ = (id) => document.getElementById(id);
+    const stripes = 4;
+    const stripWidth = 128;
+    const range = (start, width) => `${start}–${start + width - 1}`;
+    const mm1 = {
+      title: "MM1 · из Q и K в оценки внимания",
+      intro: "Одна Q C0, восемь голов и один полный S2 из 512 KV-строк. Вторая ось результата [8, 512] — выбранные KV-строки.",
+      output: "mm1ResGm", axis: "Четыре полосы по 128 KV-строк. Каждая полоса получает вклад всех 576 компонент.",
+      groupWidth: 288, sliceWidth: 96, prefix: "kL1", count: 3, inputSignal: 6, outputSignal: 7,
+      groups: [
+        { parts: [["латент 0–255"], ["RoPE 0–31", true]], slices: ["латент 0–95", "латент 96–191", "латент 192–255 + RoPE 0–31"] },
+        { parts: [["RoPE 32–63", true], ["латент 256–511"]], slices: ["RoPE 32–63 + латент 256–319", "латент 320–415", "латент 416–511"] }
+      ]
+    };
+    const mm2 = {
+      title: "MM2 · из весов и V во вклад тайла",
+      intro: "Та же Q C0 и тот же S2. Вторая ось результата [8, 512] — компоненты V. Каждая из них суммируется по 512 KV-строкам.",
+      output: "mm2ResGm", axis: "Четыре полосы по 128 компонент V. Для каждой полосы Cube проходит все 512 KV-строк.",
+      groupWidth: 256, sliceWidth: 128, prefix: "k1", count: 2, inputSignal: 8, outputSignal: 9,
+      groups: [0, 256].map(start => ({
+        parts: [[`KV ${range(start, 256)}`]],
+        slices: [`KV ${range(start, 128)}`, `KV ${range(start + 128, 128)}`]
+      }))
+    };
+    const modeInfo = {
+      mm1, mm2,
+      slots: { title: "Слоты GM · когда можно перезаписать KV", intro: "Один блок обрабатывает A0 с тремя тайлами и A1 с двумя. В новом Q номер S2 начинается с нуля. Сквозной gloop и выбор слота по остатку продолжаются." }
+    };
+    const tileNames = ["A0 / S2 0", "A0 / S2 1", "A0 / S2 2", "A1 / S2 0", "A1 / S2 1"];
+    const phaseLabels = ["GM · вход", "L1 · MTE2", "L0A / L0B", "L0C · Mmad", "Fixpipe · GM"];
+    const phases = { start: 0, l1: 1, l0: 2, mma: 3, fix: 4, done: 4 };
+    const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+    let mode = Object.hasOwn(modeInfo, location.hash.slice(1)) ? location.hash.slice(1) : "mm1";
+    let step = 0;
+    let frames;
+    let timer = null;
+    let moving = null;
+    let previousPhase = null;
+
+    function buildFrames() {
+      if (mode === "slots") return Array.from({ length: tileNames.length + 2 }, (_, loop) => ({ loop }));
+      const frames = [{ type: "start" }];
+      for (let n = 0; n < stripes; n++) {
+        for (let k = 0; k < 2; k++) {
+          frames.push({ type: "l1", n, k });
+          for (let j = 0; j < modeInfo[mode].count; j++) {
+            frames.push({ type: "l0", n, k, j }, { type: "mma", n, k, j });
+          }
+        }
+        frames.push({ type: "fix", n });
+      }
+      frames.push({ type: "done" });
+      return frames;
+    }
+    $("phases").innerHTML = phaseLabels.map((label, index) =>
+      `<li class="phase"><button type="button" data-phase="${index}">${label}</button></li>`
+    ).join("");
+    $("stripes").innerHTML = Array.from({ length: stripes }, (_, n) =>
+      `<button type="button" data-stripe="${n}"><span class="mono">${range(n * stripWidth, stripWidth)}</span></button>`
+    ).join("");
+
+    function context(frame) {
+      const settings = modeInfo[mode];
+      const isMm1 = mode === "mm1";
+      const { type, n = 0, k = 0, j } = frame;
+      const total = 2 * settings.count;
+      const before = k * settings.count + (j ?? 0);
+      const done = type === "fix" ? total : before + Number(type === "mma");
+      const written = type === "done" ? stripes : n + Number(type === "fix");
+      const active = !["start", "done"].includes(type);
+      const components = active && j !== undefined ? settings.groups[k].slices[j] : "";
+      const band = range(n * stripWidth, stripWidth);
+      return { settings, isMm1, type, n, k, j, total, done, written, active, components, band };
+    }
+
+    function describe(c) {
+      const { settings, isMm1, type, n, k, band, j, components, done, total } = c;
+      const left = isMm1 ? "Q" : "веса";
+      const right = isMm1 ? "K" : "V";
+      switch (type) {
+        case "start":
+          return [`Cube получил ID ${settings.inputSignal}`, isMm1
+            ? "MergeKv закончил сборку. В GM доступны query и query_rope, а у выбранного слота kvMergeGm две области K — латентная и позиционная."
+            : "Vec1 записал рабочие веса BF16 в vec1ResGm. Латент того же тайла в kvMergeGm теперь используется как V."];
+        case "l1":
+          return [`nL1 = ${n} · загрузка фрагмента ${settings.prefix} = ${k}`,
+            isMm1
+              ? `MTE2 берёт K для KV-строк ${band}. ${n > 0 ? "Q уже лежит в L1 и используется снова." : k === 0 ? "Для Q загружаются латент 0–255 и весь RoPE, который пересекает границу двух слотов." : "Вторую половину латента Q дописываем после RoPE 32–63."}`
+              : `MTE2 берёт V для компонент ${band} и строк ${range(k * settings.groupWidth, settings.groupWidth)}. ${n === 0 ? "Соответствующие веса тоже читаются из GM." : "Веса берутся из L1 повторно."}`];
+        case "l0":
+          return [`MTE1 подаёт срез kL0 = ${j} в L0A и L0B`,
+            `Срез ${components} подаётся с обеих сторон. В L0A находится ${left}, в L0B — ${right}. ${done ? "L0C пока хранит предыдущую частичную сумму." : "Аккумулятор этой полосы начнёт первый Mmad."}`];
+        case "mma":
+          return [`Mmad ${done} из ${total} для текущей полосы`, done === 1
+            ? "Первое произведение начинает новый аккумулятор L0C для этой полосы."
+            : `Частичное произведение прибавляется в тот же L0C. ${done === total ? "Все срезы полосы учтены. Её можно выгружать." : "Аккумулятор остаётся на месте до следующего среза."}`];
+        case "fix":
+          return [`Fixpipe выгружает полосу ${band}`, isMm1
+            ? "Готовые оценки записываются в свои 128 столбцов каждой головы в mm1ResGm. Следующая полоса начинает своё накопление."
+            : `${n === 0 ? "Перед первой записью Cube ждёт ID 5 от Vec1. " : ""}Вклад этой полосы атомарно добавляется в FP32-накопитель mm2ResGm текущей Q.`];
+        case "done":
+          return [`Cube выдаёт ID ${settings.outputSignal}`,
+            isMm1 ? "Vec1 получает матрицу FP32-оценок [8, 512] и готовит веса. Слот KV остаётся нужен MM2."
+              : "Vec2 получает готовность вклада. Для перезаписи KV-слота Cube возвращает разрешение ID 3 после чтений MM2 через MTE2."];
+      }
+    }
+
+    function showPhases(c, motion) {
+      const index = phases[c.type];
+      const buttons = Array.from($("phases").querySelectorAll("button"));
+      for (const [i, button] of buttons.entries()) {
+        if (index === i) button.setAttribute("aria-current", "step");
+        else button.removeAttribute("aria-current");
+      }
+      moving?.cancel();
+      if (motion && !reducedMotion.matches && previousPhase !== null && previousPhase !== index) {
+        const flow = $("flow").getBoundingClientRect();
+        const point = (i) => {
+          const rect = buttons[i].getBoundingClientRect();
+          return `translateX(${rect.left - flow.left + rect.width / 2}px)`;
+        };
+        const signal = $("signal");
+        signal.textContent = ["GM", "MTE2", "MTE1", "Mmad", "Fixpipe"][index];
+        moving = signal.animate([
+          { transform: point(previousPhase), opacity: 1 },
+          { transform: point(index), opacity: 1, offset: .78 },
+          { transform: point(index), opacity: 0 }
+        ], { duration: 610, easing: "ease-out" });
+      }
+      previousPhase = index;
+    }
+
+    function showMatrix(c) {
+      const { settings, isMm1, type, n, k, j, written, active, done, total, components } = c;
+      $("out-title").textContent = `${settings.output} · [8, 512] FP32`;
+      $("out-axis").textContent = settings.axis;
+      for (const [i, button] of Array.from($("stripes").children).entries()) button.setAttribute("aria-pressed", i === n && active);
+      $("matrix").innerHTML = Array.from({ length: 32 }, (_, index) => {
+        const stripe = index % stripes;
+        const row = Math.floor(index / stripes);
+        return `<i class="${stripe < written ? "written" : active && stripe === n ? "current" : ""} ${active && stripe === n && row === 3 ? "sample" : ""}"></i>`;
+      }).join("");
+      $("written").textContent = `Записано ${written} из 4 полос текущего тайла. Точка отмечает ячейку головы 3.`;
+      $("groups").innerHTML = settings.groups.map(({ parts, slices }, group) => `
+        <div class="group ${active && type !== "fix" && group === k ? "current" : ""}">
+          <strong class="group-label">${settings.prefix} = ${group} · ${settings.groupWidth}</strong>
+          <div class="components">${parts.map(([name, rope]) => `<span class="${rope ? "rope" : ""}">${name}</span>`).join("")}</div>
+          <div class="slices" style="--count: ${settings.count}">
+            ${slices.map((slice, index) => `
+              <button type="button" class="slice ${active && group * settings.count + index < done ? "part" : ""}"
+                data-group="${group}" data-slice="${index}" ${active && type !== "fix" && group === k && index === j ? 'aria-current="step"' : ""}
+                aria-label="Показать срез ${slice}" title="${slice}">${index} · ${settings.sliceWidth}</button>`
+            ).join("")}
+          </div>
+        </div>`).join("");
+      $("loop-info").textContent = active
+        ? `nL1 = ${n} · Mmad выполнено ${done} из ${total}${components ? ` · ${components}` : ""}`
+        : `Один полный тайл · ${stripes * total} вызовов Mmad и 4 выгрузки Fixpipe.`;
+    }
+
+    function showBuffers(c) {
+      const { settings, isMm1, type, n, k, j, band, active, done } = c;
+      const isLoad = type === "l0" || type === "mma";
+      const l1 = active && type !== "fix";
+      const heads = isMm1 ? "Q" : "Веса";
+      const right = isMm1 ? "K" : "V";
+      const rightL1 = isMm1 ? `[128, ${settings.groupWidth}]` : `[${settings.groupWidth}, 128]`;
+      const cards = [
+        ["L1 · левый операнд", l1, l1 ? `${heads} [8, ${settings.groupWidth}] логически, шаг 16 · NZ` : "Загрузка для первого nL1, затем переиспользование"],
+        ["L1 · правый операнд", l1, l1 ? `${right} ${rightL1} · NZ` : "Выбранный фрагмент правого операнда"],
+        ["L0A · левый срез", isLoad, isLoad ? `${heads} [16, ${settings.sliceWidth}] · ZZ · 8 голов · LoadData3D` : "Два чередующихся места"],
+        ["L0B · правый срез", isLoad, isLoad ? `${right} [${settings.sliceWidth}, 128] · ZN · ${isMm1 ? "LoadData2D" : "LoadData3D"}` : "Два чередующихся места"],
+        ["L0C · аккумулятор", type === "mma" || type === "fix", done > 0 && active
+          ? `[16, 128] FP32 · 8 полезных строк · учтено ${done * settings.sliceWidth} по оси K`
+          : "Начинается первой инструкцией Mmad полосы"],
+        ["GM · результат", type === "fix" || type === "done", type === "fix"
+          ? `ND · полоса ${band}${isMm1 ? "" : " · атомарное сложение"}`
+          : `${settings.output} · ND · шаг строки 512`]
+      ];
+      $("buffers").innerHTML = cards.map(([label, highlighted, text]) =>
+        `<div class="buffer ${highlighted ? "active" : ""}"><strong>${label}</strong><p>${text}</p></div>`
+      ).join("");
+      $("nz-demo").hidden = !isMm1 || !l1;
+      if (isMm1 && l1) {
+        const firstGroup = j === undefined ? -1 : j * 6;
+        $("nz-offsets").hidden = j === undefined;
+        if (j !== undefined) {
+          $("nz-offsets").textContent = `Смещения в текущих буферах L1 · Q: ${j} × 96 × 16 = ${j * 96 * 16} · K: ${j} × 96 × 128 = ${j * 96 * 128} BF16-элементов.`;
+        }
+        $("nz-strip").classList.toggle("restricted", j !== undefined);
+        $("nz-strip").innerHTML = Array.from({ length: 18 }, (_, index) => {
+          const rope = k === 0 ? index >= 16 : index < 2;
+          const selected = j !== undefined && index >= firstGroup && index < firstGroup + 6;
+          return `<span class="${rope ? "rope" : ""} ${selected ? "selected" : ""}"></span>`;
+        }).join("");
+        $("nz-legend").textContent = j === undefined
+          ? "Каждая группа хранит 16 компонент всех 128 KV-строк. Синий — латент, песочный — RoPE."
+          : `В L0B идут группы ${range(firstGroup, 6)} текущего фрагмента — 96 компонент всех 128 KV-строк.`;
+      }
+      const column = n * stripWidth + 17;
+      $("sample").textContent = isMm1
+        ? `score[3,${column}] складывает вклады латента и RoPE. Переход между двумя фрагментами L1 сохраняет эту ячейку L0C.`
+        : `Вклад [3,${column}] суммирует P[3,j] × V[j,${column}] по всем j от 0 до 511.`;
+    }
+
+    function showSlots({ loop }) {
+      const current = loop < tileNames.length ? loop : null;
+      const prior = loop > 0 && loop - 1 < tileNames.length ? loop - 1 : null;
+      const late = loop >= 2 && loop - 2 < tileNames.length ? loop - 2 : null;
+      const currentSlot = current === null ? null : current % 4;
+      const priorSlot = prior === null ? null : prior % 4;
+      const title = current === null
+        ? `gloop = ${loop} · завершаем поданные работы`
+        : `gloop = ${loop} · ${tileNames[current]} занимает слот ${currentSlot}`;
+      const explanation = current === 0 ? "Стартовые четыре разрешения ID 3 дают Vector доступ к четырём свободным местам."
+        : current === 3 ? "Началась Q A1. Её S2 снова равен 0, но gloop равен 3. Cube ещё читает последний тайл A0."
+        : current === 4 ? "4 % 4 = 0. Слот 0 снова используется после разрешения, которое вернул MM2 для первого тайла."
+        : "Разрешение ID 3 связано с завершением чтений MM2. Пока тайл ждёт MM2, его строки остаются доступны Cube.";
+      $("frame-title").textContent = title;
+      $("frame-text").textContent = explanation;
+      $("slots").innerHTML = Array.from({ length: 4 }, (_, index) => {
+        const isNew = index === currentSlot;
+        const released = index === priorSlot;
+        const detail = isNew ? `${tileNames[current]} · KV сохранён для MM2`
+          : released ? `${tileNames[prior]} · освобождён по ID 3` : "Свободен";
+        return `<article class="slot ${isNew ? "new" : released ? "released" : ""}">
+          <strong>Слот ${index}</strong><p>${detail}</p>
+          <div class="slot-layout"><span>512 КиБ · латент</span><span>64 КиБ · RoPE</span></div></article>`;
+      }).join("");
+      $("jobs").innerHTML = [
+        ["MergeKv → MM1", current === null ? "Новый S2 отсутствует" : `${tileNames[current]} · ID 6 для Cube`],
+        ["Vec1 → MM2", prior === null ? "—" : `${tileNames[prior]} · читает V в слоте ${priorSlot}`],
+        ["Vec2", late === null ? "—" : `${tileNames[late]} · ${late === 2 || late === 4 ? "записывает выход Q" : "промежуточный тайл"}`]
+      ].map(([label, value]) => `<div class="slot"><strong>${label}</strong><p>${value}</p></div>`).join("");
+    }
+
+    function render(motion = false) {
+      const slotsMode = mode === "slots";
+      const frame = frames[step];
+      $("mode-title").textContent = modeInfo[mode].title;
+      $("intro").textContent = modeInfo[mode].intro;
+      $("flow").hidden = slotsMode;
+      $("matrix-work").hidden = slotsMode;
+      $("slot-work").hidden = !slotsMode;
+      $("frame").classList.toggle("ready", frame.type === "done");
+      if (slotsMode) showSlots(frame);
+      else {
+        const c = context(frame);
+        const [title, explanation] = describe(c);
+        $("frame-title").textContent = title;
+        $("frame-text").textContent = explanation;
+        showPhases(c, motion);
+        showMatrix(c);
+        showBuffers(c);
+      }
+      for (const button of document.querySelectorAll(".mode")) button.setAttribute("aria-pressed", button.dataset.mode === mode);
+      $("progress").max = frames.length - 1;
+      $("progress").value = step;
+      $("progress").setAttribute("aria-valuetext", `Шаг ${step + 1} из ${frames.length}`);
+      $("counter").textContent = `Шаг ${step + 1} / ${frames.length}`;
+      $("prev").disabled = step === 0;
+      $("next").disabled = step === frames.length - 1;
+      $("play").textContent = timer === null ? "Воспроизвести" : "Пауза";
+    }
+
+    function stop() { clearInterval(timer); timer = null; }
+    function seek(index, motion = true) {
+      stop();
+      step = Math.max(0, Math.min(index, frames.length - 1));
+      render(motion);
+    }
+    function seekFrame(predicate) {
+      const index = frames.findIndex(predicate);
+      if (index >= 0) seek(index);
+    }
+    for (const button of document.querySelectorAll(".mode")) button.addEventListener("click", () => {
+      if (mode === button.dataset.mode) return;
+      mode = button.dataset.mode;
+      history.replaceState(null, "", `#${mode}`);
+      previousPhase = null;
+      frames = buildFrames();
+      seek(0, false);
+    });
+    $("phases").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-phase]");
+      if (!button) return;
+      const n = frames[step].n ?? 0;
+      const phase = Number(button.dataset.phase);
+      seekFrame(frame => phases[frame.type] === phase && (phase === 0 || frame.n === n));
+    });
+    $("stripes").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-stripe]");
+      if (button) seekFrame(frame => frame.type === "l1" && frame.n === Number(button.dataset.stripe));
+    });
+    $("groups").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-slice]");
+      if (button) {
+        const n = frames[step].n ?? 0;
+        seekFrame(frame => frame.type === "l0" && frame.n === n && frame.k === Number(button.dataset.group)
+          && frame.j === Number(button.dataset.slice));
+        $("groups").querySelector(`[data-group="${button.dataset.group}"][data-slice="${button.dataset.slice}"]`)?.focus();
+      }
+    });
+    $("prev").addEventListener("click", () => seek(step - 1));
+    $("next").addEventListener("click", () => seek(step + 1));
+    $("restart").addEventListener("click", () => seek(0));
+    $("progress").addEventListener("input", (event) => seek(Number(event.target.value)));
+    $("play").addEventListener("click", () => {
+      if (timer !== null) stop();
+      else {
+        if (step === frames.length - 1) step = 0;
+        timer = setInterval(() => {
+          step += 1;
+          if (step === frames.length - 1) stop();
+          render(true);
+        }, 1550);
+      }
+      render();
+    });
+    frames = buildFrames();
+    render();
+  </script>
+</body>
+</html>

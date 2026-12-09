@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SparseFlashAttention — от батча до S2-тайла</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #e8eee8;
+      --dark: #172724;
+      --muted: #50615b;
+      --paper: #f5f6ef;
+      --surface: #fffefa;
+      --line: #d7ddd1;
+      --accent: #244f40;
+      --a: #dfedfb;
+      --b: #fde4c2;
+      --c: #dcecd0;
+      font-family: system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--paper); color: var(--dark); line-height: 1.55; }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: clamp(2rem, 5vw, 3.9rem); line-height: 1.03; letter-spacing: -.055em; }
+    h2 { font-size: 1.43rem; letter-spacing: -.025em; }
+    h3 { font-size: .99rem; }
+    a { color: inherit; text-underline-offset: .22em; }
+    code, output, .token, .readout { font-family: ui-monospace, monospace; }
+    button, input { font: inherit; }
+    button { cursor: pointer; color: inherit; }
+    button:disabled { cursor: default; opacity: .48; }
+    :focus-visible { outline: 3px solid #916120; outline-offset: 3px; }
+    .wrap { max-width: 1240px; margin-inline: auto; padding-inline: clamp(1rem, 4vw, 2rem); }
+    header { background: var(--dark); color: var(--ink); }
+    header .wrap { padding-block: 1.5rem 2.45rem; }
+    header a { display: inline-block; margin-bottom: 1.35rem; font-size: .92rem; }
+    header p { margin-top: .9rem; max-width: 62ch; color: #c9d8cc; }
+    main { padding-block: 1.25rem 2rem; }
+    .panel { padding: clamp(1rem, 3vw, 1.5rem); margin-bottom: 1rem; border: 1px solid var(--line); border-radius: 1rem; background: var(--surface); }
+    .sub { margin-top: .3rem; color: var(--muted); font-size: .95rem; }
+    .requests, .blocks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .55rem; margin-top: .9rem; }
+    .request, .block { border: 1px solid var(--line); border-radius: .65rem; min-width: 0; padding: .65rem .75rem; }
+    .request { background: var(--req); }
+    .req-a { --req: var(--a); }
+    .req-b { --req: var(--b); }
+    .req-c { --req: var(--c); }
+    .request span, .block span { display: block; font-size: .83rem; }
+    .request .counts { margin-top: .12rem; }
+    .ribbon { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: .2rem; margin-top: .8rem; }
+    .token { text-align: center; padding: .25rem .05rem; font-size: clamp(.76rem, 1.9vw, 1rem); }
+    .token .cell { display: block; background: var(--req); border: 1px solid transparent; border-radius: .35rem; padding: .27rem 0; transition: background-color .18s, color .18s; }
+    .token .row-index { display: block; margin-top: .14rem; font-size: .72em; color: var(--muted); }
+    .token.assigned .cell { border-color: var(--accent); }
+    .token.current .cell { background: var(--accent); color: white; font-weight: 700; }
+    .ribbon-label { margin-top: .35rem; font-size: .82rem; color: var(--muted); }
+    .metadata { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin-top: .65rem; font-size: .86rem; }
+    .blocks button { background: var(--paper); text-align: left; }
+    .block[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+    .block .range { margin: .15rem 0; font-weight: 650; }
+    .block .detail { color: var(--muted); }
+    .toolbar { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: 1rem; align-items: center; }
+    .action { background: var(--paper); border: 1px solid var(--line); border-radius: .5rem; min-height: 2.6rem; padding: .4rem .8rem; }
+    #play { color: white; background: var(--accent); border-color: var(--accent); }
+    .action:hover:not(:disabled), .block:hover { border-color: var(--accent); }
+    #counter { margin-left: auto; white-space: nowrap; font-size: .87rem; }
+    #progress { width: 100%; accent-color: var(--accent); margin: .8rem 0 .25rem; }
+    .current-frame { min-height: 6rem; padding: .7rem .85rem; background: #e8efe7; border-left: 3px solid var(--accent); border-radius: .35rem; }
+    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    .current-frame p { margin-top: .2rem; }
+    .flow { --flow-gap: .68rem; position: relative; margin: .65rem 0 .65rem; padding-top: 1.35rem; }
+    .stages {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: var(--flow-gap);
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+    .stage {
+      position: relative;
+      display: grid;
+      place-items: center;
+      min-height: 3.1rem;
+      padding: .2rem .12rem;
+      text-align: center;
+      font-size: clamp(.72rem, 1.2vw, .87rem);
+      font-weight: 650;
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: .45rem;
+      transition: background-color .18s, color .18s;
+    }
+    .stage:not(:last-child)::after {
+      position: absolute;
+      left: calc(100% + 1px);
+      width: var(--flow-gap);
+      color: var(--muted);
+      content: "›";
+    }
+    .stage.reached { border-color: #9bab9c; }
+    .stage[aria-current="step"] { color: white; background: var(--accent); border-color: var(--accent); }
+    .signal {
+      position: absolute;
+      top: 0;
+      left: 0;
+      z-index: 1;
+      translate: -50% 0;
+      padding: .08rem .35rem;
+      border: 1px solid #ba7e34;
+      border-radius: .28rem;
+      background: #f9d49e;
+      color: #382109;
+      font: .71rem/1.1 ui-monospace, monospace;
+      white-space: nowrap;
+      pointer-events: none;
+      opacity: 0;
+    }
+    .payload {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+      align-items: stretch;
+      gap: .45rem;
+      margin-top: .65rem;
+    }
+    .snapshot {
+      padding: .55rem .62rem;
+      border: 1px solid var(--line);
+      border-radius: .5rem;
+    }
+    .snapshot h3 { font-size: .79rem; color: var(--muted); }
+    .snapshot-out { background: #edf2e8; border-color: #a7bba6; }
+    .snapshot-arrow { align-self: center; color: var(--accent); }
+    .fields { display: flex; flex-wrap: wrap; align-content: flex-start; gap: .26rem; margin-top: .32rem; min-height: 3.3rem; }
+    .fields span { max-width: 100%; padding: .1rem .3rem; font: .78rem/1.4 ui-monospace, monospace; overflow-wrap: anywhere; background: var(--paper); border: 1px solid var(--line); border-radius: .26rem; }
+    .snapshot-out .fields span { background: var(--surface); }
+    .counters { margin-top: .6rem; color: var(--muted); font-size: .8rem; }
+    .request.current-request { outline: 2px solid var(--accent); outline-offset: -2px; }
+    .token.in-sequence .cell { box-shadow: inset 0 -3px var(--accent); }
+    .token.current .cell { box-shadow: none; }
+    .tiles { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: .38rem; margin: .7rem 0 .3rem; }
+    .tiles li { flex: 1 1 6rem; background: var(--paper); border: 1px solid var(--line); border-radius: .35rem; padding: .34rem .5rem; font-size: .81rem; }
+    .tile-capacity { display: block; position: relative; margin-bottom: .28rem; height: .27rem; border-radius: .25rem; background: #dce5d8; }
+    .tile-capacity::before { content: ""; display: block; width: var(--tile-fill); min-width: 2px; height: 100%; background: #50785e; border-radius: inherit; }
+    .tiles [aria-current="step"] .tile-capacity { background: #708e7d; }
+    .tiles [aria-current="step"] .tile-capacity::before { background: #f8bc6d; }
+    .tiles .sent { border-color: #9bab9c; }
+    .tiles [aria-current="step"] { background: var(--accent); border-color: var(--accent); color: white; }
+    .tile-panel { margin-top: .85rem; }
+    details summary { cursor: pointer; font-weight: 650; }
+    details p { margin-top: .5rem; }
+    @media (min-width: 960px) {
+      main {
+        display: grid;
+        grid-template-columns: minmax(0, .95fr) minmax(0, 1.05fr);
+        grid-template-areas: "batch walk" "blocks walk" "notes walk";
+        align-content: start;
+        align-items: start;
+        gap: 1rem;
+      }
+      main > .panel { margin-bottom: 0; }
+      #batch { grid-area: batch; }
+      #assignment { grid-area: blocks; }
+      #walk { grid-area: walk; }
+      main > details { grid-area: notes; }
+    }
+    @media (max-width: 620px) {
+      .request, .block { padding: .45rem .4rem; }
+      .block .range { overflow-wrap: anywhere; }
+    }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a href="../README.md">Раздел SparseFlashAttention</a>
+      <h1>От батча до S2-тайла</h1>
+      <p>Как baseline SparseFlashAttention в vLLM Ascend v0.30.0 делит Query между блоками NPU, обходит запросы и передаёт очередной тайл в конвейер.</p>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript><p class="panel">Для пошагового воспроизведения включи JavaScript в браузере.</p></noscript>
+    <section class="panel" id="batch" aria-labelledby="batch-title">
+      <h2 id="batch-title">Один батч, три запроса</h2>
+      <p class="sub">В TND новые Q-позиции всех запросов идут подряд. У B и C часть токенов уже в KV-кэше.</p>
+      <div class="requests" id="requests"></div>
+      <div class="ribbon" id="ribbon" aria-label="Q-позиции по порядку в Query"></div>
+      <p class="ribbon-label">Под каждой Q указан её общий номер строки в Query. Рамкой отмечен диапазон выбранного блока.</p>
+      <p class="metadata">
+        <span><code>actualSeqLengthsQ = [6, 10, 12]</code> · накопленные концы Q</span>
+        <span><code>actualSeqLengthsKV = [6, 514, 2050]</code> · длины KV для постраничного кэша</span>
+      </p>
+    </section>
+    <section class="panel" id="assignment" aria-labelledby="blocks-title">
+      <h2 id="blocks-title">Раздача Q вычислительным блокам</h2>
+      <p class="sub">В учебном примере три блока, в каждом один AIC и два AIV. Baseline делит 12 Q на непрерывные диапазоны по 4 Q. Число S2-тайлов в получившихся диапазонах различается.</p>
+      <div class="blocks" id="blocks" role="group" aria-label="Выбор вычислительного блока"></div>
+    </section>
+    <section class="panel" id="walk" aria-labelledby="walk-title">
+      <h2 id="walk-title">Путь Q до конвейера</h2>
+      <p class="sub" id="bounds"></p>
+      <div class="toolbar" aria-label="Управление воспроизведением">
+        <button type="button" class="action" id="restart">С начала</button>
+        <button type="button" class="action" id="prev">Назад</button>
+        <button type="button" class="action" id="next">Дальше</button>
+        <button type="button" class="action" id="play">Воспроизвести</button>
+        <output id="counter" for="progress"></output>
+      </div>
+      <input id="progress" type="range" min="0" max="0" value="0" step="1" aria-label="Шаг анимации">
+      <div class="flow" id="flow">
+        <ol class="stages" id="stages" aria-label="Маршрут до конвейера">
+          <li class="stage" data-stage="range">Диапазон</li>
+          <li class="stage" data-stage="sequence">Запрос</li>
+          <li class="stage" data-stage="query">Q-позиция</li>
+          <li class="stage" data-stage="tile">S2-тайл</li>
+          <li class="stage" data-stage="dispatch">Вызов</li>
+        </ol>
+        <span class="signal" id="signal" aria-hidden="true"></span>
+      </div>
+      <div class="current-frame" role="status" aria-atomic="true">
+        <h3 id="frame-title"></h3>
+        <p id="frame-text"></p>
+        <span id="spoken-payload" class="sr-only"></span>
+      </div>
+      <div class="payload">
+        <article class="snapshot">
+          <h3>Вход на шаге</h3>
+          <div class="fields" id="payload-in"></div>
+        </article>
+        <span class="snapshot-arrow" aria-hidden="true">→</span>
+        <article class="snapshot snapshot-out">
+          <h3>Результат шага</h3>
+          <div class="fields" id="payload-out"></div>
+        </article>
+      </div>
+      <p class="counters" id="loop-counters" hidden aria-label="Счётчики вложенных циклов"><code id="seq-value"></code> <code id="q-value"></code> <code id="s2-value"></code></p>
+      <div class="tile-panel" id="tile-panel" hidden>
+        <h3>План S2 для <span id="tile-q"></span></h3>
+        <p class="sub" id="q-math"></p>
+        <ol class="tiles" id="tiles" aria-label="Диапазоны позиций в sparse-списке текущей Q"></ol>
+        <p class="sub">Полоса показывает заполнение тайла из 512 позиций. Интервалы обозначают позиции в sparse-списке, где хранятся номера KV-строк.</p>
+      </div>
+    </section>
+    <details class="panel">
+      <summary>Как пример соотносится с кодом baseline</summary>
+      <p><code>InitCalcParamsEach()</code> задаёт диапазоны по числу Q. Для одной KV-головы <code>bN2LoopIdx</code> совпадает с номером запроса <code>bIdx</code>. В этой конфигурации MLA один шаг <code>gS1LoopIdx</code> соответствует одной Q-позиции.</p>
+      <p>В <code>ProcessBalance()</code> конец диапазона включителен. <code>gS1LoopIdx</code> начинается с <code>gS1Start</code> и при переходе к следующему запросу начинает с нуля. <code>s2LoopIdx</code> возвращается к нулю для каждой Q. <code>gloop</code> растёт через все вызовы <code>PreloadPipeline</code> в блоке.</p>
+      <p>В примере <code>sparseBlockSize = 1</code>, размер S2 равен 512, top-k равен 2048. Планируемая длина равна минимуму из causal-границы и top-k. Пример предполагает, что индексатор заполнил все эти позиции допустимыми индексами.</p>
+      <p>Каждый блок обходит свой диапазон параллельно с остальными. Воспроизведение показывает порядок обхода одного блока. Код делает ещё два вызова <code>PreloadPipeline</code> без новых тайлов после конца его диапазона.</p>
+      <p><a href="../reading-the-code.md">Маршрут по функциям и строкам исходника</a></p>
+      <p><a href="baseline-pipeline.html">Следующая анимация · пять стадий конвейера</a></p>
+    </details>
+  </main>
+  <script>
+    "use strict";
+
+    const requests = [
+      { name: "A", qLength: 6, kvLength: 6 },
+      { name: "B", qLength: 4, kvLength: 514 },
+      { name: "C", qLength: 2, kvLength: 2050 }
+    ];
+    const blockCount = 3;
+    const tileSize = 512;
+    const topK = 2048;
+    const $ = (id) => document.getElementById(id);
+    const queryRows = requests.flatMap((request, bIdx) =>
+      Array.from({ length: request.qLength }, (_, qIdx) => {
+        const history = request.kvLength - request.qLength;
+        const causalLimit = history + qIdx + 1;
+        const sparseLength = Math.min(causalLimit, topK);
+        return {
+          request, bIdx, qIdx, history, causalLimit, sparseLength,
+          name: request.name + qIdx,
+          tiles: Array.from({ length: Math.ceil(sparseLength / tileSize) }, (_, tileIdx) => {
+            const start = tileIdx * tileSize;
+            return { start, end: Math.min(start + tileSize, sparseLength) - 1 };
+          })
+        };
+      })
+    );
+    const perBlock = Math.ceil(queryRows.length / blockCount);
+    const blocks = Array.from({ length: blockCount }, (_, id) => {
+      const first = id * perBlock;
+      const rows = queryRows.slice(first, first + perBlock);
+      return { id, first, rows, tiles: rows.reduce((sum, row) => sum + row.tiles.length, 0) };
+    });
+
+    function buildFrames(block) {
+      const frames = [{ type: "range" }];
+      let sequence = -1;
+      let gloop = 0;
+      for (const row of block.rows) {
+        if (row.bIdx !== sequence) {
+          frames.push({ type: "sequence", row });
+          sequence = row.bIdx;
+        }
+        frames.push({ type: "query", row });
+        for (const [tileIdx, tile] of row.tiles.entries()) {
+          frames.push({ type: "tile", row, tileIdx, tile });
+          frames.push({ type: "dispatch", row, tileIdx, tile, gloop });
+          gloop += 1;
+        }
+      }
+      frames.push({ type: "end", gloop });
+      return frames;
+    }
+
+    $("requests").innerHTML = requests.map(({ name, qLength, kvLength }) =>
+      `<div class="request req-${name.toLowerCase()}"><strong>Запрос ${name}</strong>
+      <span class="counts">Q = ${qLength} · KV = ${kvLength}</span>
+      <span>История до чанка · ${kvLength - qLength}</span></div>`
+    ).join("");
+    $("blocks").innerHTML = blocks.map(({ id, rows, tiles }) =>
+      `<button type="button" class="block" data-block="${id}" aria-pressed="false">
+      <strong>Блок ${id}</strong><span class="range">${rows[0].name}…${rows.at(-1).name}</span>
+      <span class="detail">${rows.length} Q · ${tiles} S2</span></button>`
+    ).join("");
+    $("ribbon").innerHTML = queryRows.map(({ name, request }, flatIdx) =>
+      `<div class="token req-${request.name.toLowerCase()}"><span class="cell">${name}</span>
+      <span class="row-index">${flatIdx}</span></div>`
+    ).join("");
+
+    let block = blocks[2];
+    let frames = buildFrames(block);
+    let cursor = 0;
+    let timer = null;
+
+    function describe(frame) {
+      const { row, tile, tileIdx, gloop } = frame;
+      const first = block.rows[0];
+      const last = block.rows.at(-1);
+      const lastFlat = block.first + block.rows.length - 1;
+      const range = `Строки ${block.first}–${lastFlat}`;
+
+      switch (frame.type) {
+        case "range":
+          return {
+            title: "Блок получил диапазон Q",
+            text: `Baseline делит ${queryRows.length} строк на ${blockCount} блоков. Блоку ${block.id} достаются Q от ${first.name} до ${last.name}.`,
+            input: [`Query · ${queryRows.length} строк`, `${blockCount} блока`],
+            output: [`Блок ${block.id}`, range, ...block.rows.map(item => item.name)]
+          };
+        case "sequence":
+          return {
+            title: `Внешний цикл выбирает запрос ${row.request.name}`,
+            text: `Читаем длины этого запроса. Обход его Q в этом блоке начнётся с ${row.name}.`,
+            input: [range, "Концы Q", "Длины KV"],
+            output: [`Запрос ${row.request.name}`, `Q_len = ${row.request.qLength}`, `KV_len = ${row.request.kvLength}`, `Начало · ${row.name}`]
+          };
+        case "query":
+          return {
+            title: `Средний цикл планирует работу для ${row.name}`,
+            text: `Прибавляем к истории число видимых токенов чанка. Ограничиваем длину списка по top-k и делим его на S2-тайлы.`,
+            input: [row.name, `История · ${row.history}`, `Q внутри чанка · ${row.qIdx}`, `top-k · ${topK}`],
+            output: [`Causal-граница · ${row.causalLimit}`, `Список · ${row.sparseLength}`, `S2 · ${row.tiles.length}`]
+          };
+        case "tile":
+          return {
+            title: `Внутренний цикл выбирает тайл ${tileIdx} для ${row.name}`,
+            text: `Номер тайла задаёт начало порции в sparse-списке. Последняя порция ограничена длиной списка.`,
+            input: [`Список ${row.name} · ${row.sparseLength}`, `s2LoopIdx = ${tileIdx}`, `Размер S2 · ${tileSize}`],
+            output: [`Позиции ${tile.start}–${tile.end}`, `Размер порции · ${tile.end - tile.start + 1}`]
+          };
+        case "dispatch":
+          return {
+            title: "Очередной шаг входит в PreloadPipeline",
+            text: `Вызов получает состояние обхода для ${row.name} и тайла ${tileIdx}. Сборка KV происходит внутри конвейера.`,
+            input: [row.name, `S2 ${tileIdx} · позиции ${tile.start}–${tile.end}`],
+            output: ["PreloadPipeline", `gloop = ${gloop}`, `s2LoopIdx = ${tileIdx}`]
+          };
+        case "end":
+          return {
+            title: "Диапазон блока пройден",
+            text: "Код делает ещё два шага конвейера для завершения работ по уже поданным тайлам.",
+            input: [`Блок ${block.id}`, `Подано S2 · ${gloop}`],
+            output: ["Новых S2 · 0", "Шагов для завершения · 2"]
+          };
+      }
+    }
+
+    let previousStage = null;
+    let transfer = null;
+    const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+    const stageNodes = Array.from($("stages").children);
+
+    function renderFlow(frame) {
+      const { title, text, input, output } = describe(frame);
+      const { row, tileIdx } = frame;
+      const activeIndex = stageNodes.findIndex((stage) => stage.dataset.stage === frame.type);
+      const lastReached = frame.type === "end" ? stageNodes.length - 1 : activeIndex;
+      for (const [index, stage] of stageNodes.entries()) {
+        stage.classList.toggle("reached", index <= lastReached);
+        if (index === activeIndex) stage.setAttribute("aria-current", "step");
+        else stage.removeAttribute("aria-current");
+      }
+      $("frame-title").textContent = title;
+      $("frame-text").textContent = text;
+      $("spoken-payload").textContent = `Вход. ${input.join(". ")}. Результат. ${output.join(". ")}.`;
+      for (const [id, fields] of [["payload-in", input], ["payload-out", output]]) {
+        $(id).replaceChildren(...fields.map((value) => {
+          const field = document.createElement("span");
+          field.textContent = value;
+          return field;
+        }));
+      }
+
+      if (frame === previousStage?.frame) return;
+      transfer?.cancel();
+      if (!reducedMotion.matches && previousStage && previousStage.index !== activeIndex &&
+          previousStage.index >= 0 && activeIndex >= 0) {
+        const signal = $("signal");
+        signal.textContent = tileIdx !== undefined ? `S2 ${tileIdx}` : row?.name ?? `Блок ${block.id}`;
+        const container = $("flow").getBoundingClientRect();
+        const point = (index) => {
+          const rect = stageNodes[index].getBoundingClientRect();
+          return `translateX(${rect.left - container.left + rect.width / 2}px)`;
+        };
+        transfer = signal.animate([
+          { transform: point(previousStage.index), opacity: 1 },
+          { transform: point(activeIndex), opacity: 1, offset: .78 },
+          { transform: point(activeIndex), opacity: 0 }
+        ], { duration: 700, easing: "ease-out" });
+      }
+      previousStage = { index: activeIndex, frame };
+    }
+
+    function render() {
+      const frame = frames[cursor];
+      const { row, type, tileIdx } = frame;
+      const hasQuery = type === "query" || tileIdx !== undefined;
+      const first = block.rows[0];
+      const last = block.rows.at(-1);
+
+      $("bounds").textContent = `Блок ${block.id} · (bN2Start, gS1Start) = (${first.bIdx}, ${first.qIdx}) · (bN2End, gS1End) = (${last.bIdx}, ${last.qIdx})`;
+      for (const [index, cell] of Array.from($("ribbon").children).entries()) {
+        cell.classList.toggle("assigned", index >= block.first && index < block.first + block.rows.length);
+        cell.classList.toggle("in-sequence", row && block.rows.includes(queryRows[index]) && queryRows[index].bIdx === row.bIdx);
+        cell.classList.toggle("current", hasQuery && queryRows[index] === row);
+      }
+      for (const button of $("blocks").children) {
+        button.setAttribute("aria-pressed", Number(button.dataset.block) === block.id);
+      }
+      for (const [index, request] of Array.from($("requests").children).entries()) {
+        request.classList.toggle("current-request", row?.bIdx === index);
+      }
+      renderFlow(frame);
+      $("loop-counters").hidden = !row;
+      $("seq-value").textContent = row ? `Внешний · bIdx = ${row.bIdx}` : "";
+      $("q-value").textContent = hasQuery ? ` / Средний · gS1LoopIdx = ${row.qIdx}` : "";
+      $("s2-value").textContent = tileIdx !== undefined ? ` / Внутренний · s2LoopIdx = ${tileIdx}` : "";
+      $("tile-panel").hidden = !hasQuery;
+      if (hasQuery) {
+        $("tile-q").textContent = row.name;
+        $("q-math").textContent = `Causal-граница = ${row.history} + ${row.qIdx} + 1 = ${row.causalLimit}. Длина списка по плану = min(${row.causalLimit}, ${topK}) = ${row.sparseLength}. Размер S2 — до ${tileSize} позиций.`;
+        $("tiles").innerHTML = row.tiles.map((tile, index) => {
+          const state = index === tileIdx ? ' aria-current="step"' : index < tileIdx ? ' class="sent"' : "";
+          const fill = 100 * (tile.end - tile.start + 1) / tileSize;
+          return `<li${state}><span class="tile-capacity" style="--tile-fill: ${fill}%" aria-hidden="true"></span>S2 ${index} · ${tile.start}–${tile.end}</li>`;
+        }).join("");
+      }
+      $("progress").max = frames.length - 1;
+      $("progress").value = cursor;
+      $("progress").setAttribute("aria-valuetext", `Шаг ${cursor + 1} из ${frames.length}`);
+      $("counter").textContent = `Шаг ${cursor + 1} / ${frames.length}`;
+      $("restart").disabled = cursor === 0;
+      $("prev").disabled = cursor === 0;
+      $("next").disabled = cursor === frames.length - 1;
+      $("play").textContent = timer !== null ? "Пауза" : "Воспроизвести";
+    }
+
+    function stopPlayback() {
+      clearInterval(timer);
+      timer = null;
+    }
+
+    function seek(index) {
+      stopPlayback();
+      cursor = Math.max(0, Math.min(index, frames.length - 1));
+      render();
+    }
+
+    $("blocks").addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-block]");
+      if (!button) return;
+      block = blocks[Number(button.dataset.block)];
+      frames = buildFrames(block);
+      seek(0);
+    });
+    $("restart").addEventListener("click", () => seek(0));
+    $("prev").addEventListener("click", () => seek(cursor - 1));
+    $("next").addEventListener("click", () => seek(cursor + 1));
+    $("progress").addEventListener("input", (event) => seek(Number(event.target.value)));
+    $("play").addEventListener("click", () => {
+      if (timer !== null) {
+        stopPlayback();
+      } else {
+        if (cursor === frames.length - 1) cursor = 0;
+        timer = setInterval(() => {
+          cursor += 1;
+          if (cursor === frames.length - 1) stopPlayback();
+          render();
+        }, 2000);
+      }
+      render();
+    });
+
+    render();
+  </script>
+</body>
+</html>

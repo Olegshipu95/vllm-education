@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MergeKv — как Vector собирает KV-тайл</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #172724;
+      --muted: #4e625a;
+      --paper: #f5f6ef;
+      --surface: #fffefa;
+      --line: #d7ddd1;
+      --accent: #275b4a;
+      --aiv0: #3c674e;
+      --aiv0-soft: #dcece3;
+      --aiv1: #3e5e84;
+      --aiv1-soft: #e2eaf5;
+      font: 16px/1.5 system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--paper); color: var(--ink); }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: clamp(2.15rem, 6vw, 4rem); line-height: 1.04; letter-spacing: -.05em; }
+    h2 { font-size: 1.45rem; letter-spacing: -.025em; }
+    h3 { font-size: 1rem; }
+    a { color: inherit; text-underline-offset: .22em; }
+    button, input { font: inherit; }
+    button { cursor: pointer; color: inherit; }
+    button:disabled { cursor: default; opacity: .48; }
+    code, output, .chip, .formula { font-family: ui-monospace, monospace; }
+    :focus-visible { outline: 3px solid #916120; outline-offset: 3px; }
+    .wrap { max-width: 1160px; margin-inline: auto; padding-inline: clamp(1rem, 4vw, 2rem); }
+    header { background: var(--ink); color: #eef4ed; }
+    header .wrap { padding-block: 1.25rem 1.8rem; }
+    nav { display: flex; flex-wrap: wrap; gap: .3rem 1.15rem; margin-bottom: .85rem; font-size: .9rem; }
+    header p { margin-top: .65rem; color: #c9d8cc; }
+    main { padding-block: 1rem 2rem; }
+    .panel { padding: clamp(.85rem, 2vw, 1.35rem); background: var(--surface); border: 1px solid var(--line); border-radius: .95rem; }
+    .intro, .small, .memory-label, .formula { color: var(--muted); }
+    .intro { margin-top: .25rem; max-width: 84ch; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin-top: .85rem; }
+    .control, .phase button { border: 1px solid var(--line); border-radius: .45rem; background: var(--paper); }
+    .control { min-height: 2.45rem; padding: .38rem .66rem; }
+    #play { color: white; background: var(--accent); border-color: var(--accent); }
+    #counter { margin-left: auto; font-size: .83rem; }
+    #progress { width: 100%; margin: .55rem 0 0; accent-color: var(--accent); }
+    .phases, .ribbon { list-style: none; padding: 0; }
+    .phases { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .35rem; margin: .55rem 0 .65rem; }
+    .phase button { width: 100%; min-height: 2.55rem; padding: .25rem .08rem; line-height: 1.2; font-size: clamp(.72rem, 1.65vw, .92rem); overflow-wrap: anywhere; }
+    .phase [aria-current="step"] { color: white; background: var(--accent); border-color: var(--accent); }
+    .frame { background: #e8efe7; border-left: 3px solid var(--accent); border-radius: .4rem; padding: .55rem .75rem; }
+    .frame p { margin-top: .15rem; }
+    .tile { margin-top: .75rem; }
+    .unit-0 { --lane: var(--aiv0); --lane-soft: var(--aiv0-soft); }
+    .unit-1 { --lane: var(--aiv1); --lane-soft: var(--aiv1-soft); }
+    .ribbon { display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: .17rem; margin: .35rem 0 .25rem; }
+    .ribbon li { height: .75rem; background: var(--lane-soft); border: 1px solid transparent; border-radius: .16rem; }
+    .ribbon li:nth-child(9) { margin-left: .13rem; }
+    .ribbon li.written { background: var(--lane); }
+    .ribbon li.current { border-color: #9a5d19; box-shadow: inset 0 0 0 1px #9a5d19; }
+    .ribbon-labels { display: grid; grid-template-columns: 1fr 1fr; gap: .4rem; font-size: .78rem; }
+    .ribbon-labels span { color: var(--lane); }
+    .lanes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem; margin-top: .85rem; }
+    .lane { min-width: 0; padding: .65rem; border: 1px solid var(--line); border-top: 3px solid var(--lane); border-radius: .6rem; }
+    .lane h3 { color: var(--lane); margin-bottom: .38rem; }
+    .lane p + p { margin-top: .32rem; }
+    .small { font-size: .87rem; }
+    .formula { display: block; font-size: .8rem; overflow-wrap: anywhere; }
+    .pairs { display: grid; grid-template-columns: 1fr 1fr; gap: .36rem; }
+    .pair, .memory-box { min-width: 0; padding: .4rem; background: var(--paper); border: 1px solid var(--line); border-radius: .38rem; }
+    .pair .formula { margin-top: .26rem; }
+    .copy-map { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: .25rem; }
+    .copy-map + .copy-map { margin-top: .4rem; }
+    .memory-label { display: block; margin-bottom: .2rem; font-size: .77rem; overflow-wrap: anywhere; }
+    .rows { display: flex; flex-wrap: wrap; align-items: center; gap: .17rem; min-height: 1.3rem; }
+    .chip { display: inline-block; padding: .08rem .23rem; background: var(--lane-soft); border-radius: .25rem; font-size: .76rem; overflow-wrap: anywhere; }
+    .chip.first { background: #f6dab5; }
+    .chip.second { background: #e8def5; }
+    .gap { color: var(--muted); font-size: .69rem; white-space: nowrap; }
+    .copy-arrow { font-size: .84rem; color: var(--lane); }
+    .copy-target { position: relative; z-index: 1; }
+    .transfer-note { margin-top: .43rem; }
+    .signal { display: grid; grid-template-columns: 1fr 1fr; gap: .35rem; }
+    .signal span { padding: .33rem .4rem; background: var(--lane-soft); border-radius: .32rem; font-size: .8rem; }
+    .wait { background: #f8eedb; }
+    #cube-state { margin-top: .65rem; padding: .45rem .65rem; border: 1px solid var(--line); border-radius: .42rem; }
+    #cube-state.ready { border-color: var(--accent); background: var(--aiv0-soft); }
+    .notes { margin-top: .8rem; }
+    .notes summary { cursor: pointer; font-weight: 650; }
+    .notes p { margin-top: .45rem; }
+    @media (max-width: 720px) { .lanes { grid-template-columns: 1fr; } }
+    @media (max-width: 520px) {
+      .phases { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      #counter { margin-left: 0; }
+      .ribbon { gap: .12rem; }
+      .ribbon-labels { font-size: .73rem; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <nav aria-label="Раздел SparseFlashAttention">
+        <a href="../README.md">Раздел SparseFlashAttention</a>
+        <a href="baseline-pipeline.html">Пять стадий конвейера</a>
+      </nav>
+      <h1>MergeKv · сборка KV-тайла</h1>
+      <p>BF16 MLA prefill в baseline vLLM Ascend v0.30.0</p>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript><p class="panel">Для воспроизведения включи JavaScript в браузере.</p></noscript>
+    <section class="panel" aria-labelledby="sample-title">
+      <h2 id="sample-title">Один S2-тайл, два AIV</h2>
+      <p class="intro">Возьмём <code>C0</code> из обзорной анимации и её второй S2-тайл из 512 позиций. В каждом AIV проследим первую пару. Значения sparse-индексов и <code>block_table</code> учебные.</p>
+      <div class="controls" aria-label="Управление воспроизведением">
+        <button type="button" class="control" id="prev">Назад</button>
+        <button type="button" class="control" id="next">Дальше</button>
+        <button type="button" class="control" id="play">Воспроизвести</button>
+        <button type="button" class="control" id="restart">С начала</button>
+        <output id="counter" for="progress"></output>
+      </div>
+      <input id="progress" type="range" min="0" max="8" value="0" step="1" aria-label="Шаг анимации">
+      <ol class="phases" id="phases" aria-label="Маршрут MergeKv"></ol>
+      <div class="frame" role="status" aria-atomic="true">
+        <h3 id="frame-title"></h3>
+        <p id="frame-text"></p>
+      </div>
+      <div class="tile">
+        <h3>S2 1 · позиции 512–1023 sparse-списка</h3>
+        <ol class="ribbon" id="ribbon" aria-label="Прогресс записи пачек в kvMergeGm"></ol>
+        <p class="ribbon-labels"><span class="unit-0">vector0 · строки тайла 0–255</span><span class="unit-1">vector1 · строки тайла 256–511</span></p>
+        <p class="small">Одна ячейка — 32 позиции тайла. Сплошная заливка отмечает пачки, запись которых уже завершена.</p>
+      </div>
+      <div class="lanes" id="lanes" aria-label="Данные двух AIV"></div>
+      <p id="cube-state" class="small"></p>
+    </section>
+    <details class="panel notes">
+      <summary>Размеры, границы и номера буферов</summary>
+      <p>При <code>sparseBlockSize = 1</code> один sparse-индекс выбирает одну KV-строку. Для <code>C0</code> исключающая causal-граница равна <code>2050 − 2 + 0 + 1 = 2049</code>. Например, в паре <code>2047, 2049</code> <code>CopyInKv</code> перейдёт к одиночным чтениям, и строка 2049 будет пропущена. Если собранных строк меньше выделенного диапазона AIV, его хвост заполняется нулями. Vec1 использует счётчики валидных строк для маски.</p>
+      <p><code>srcStride</code> в переносе GM → UB показывает промежуток в байтах от конца первой строки до начала второй. Он считается отдельно для латента и RoPE. Между строками назначения UB промежуток нулевой.</p>
+      <p>На блок предусмотрено четыре слота собранного KV. Для <code>runInfo.loop = 5</code> оба AIV используют слот 1 в <code>kvMergeGm</code>, потому что <code>5 % 4 = 1</code>. До сборки AIV ждут ID 3, разрешающий занять слот. После MM2 Cube возвращает разрешение на повторное использование.</p>
+      <p><a href="../merge-kv.md">Разбор MergeKv с именами функций и строками исходника</a></p>
+    </details>
+  </main>
+  <script>
+    "use strict";
+
+    const $ = (id) => document.getElementById(id);
+    const tileSize = 512;
+    const batchSize = 32;
+    const pageSize = 128;
+    const rowsPerVector = tileSize / 2;
+    const batchesPerVector = rowsPerVector / batchSize;
+    const sparseStart = tileSize;
+    const blockTable = [4, 7, 9];
+    const planes = [
+      { name: "Латент", source: "key", width: 512 },
+      { name: "RoPE", source: "key_rope", width: 64 }
+    ];
+    const vectors = [[130, 5], [270, 132]].map((indices, unit) => {
+      const first = unit * rowsPerVector;
+      const pairs = indices.map((logical, index) => {
+        const page = Math.floor(logical / pageSize);
+        const row = logical % pageSize;
+        const physicalPage = blockTable[page];
+        return { index, logical, page, row, physicalPage, physical: physicalPage * pageSize + row };
+      });
+      return { unit, first, pairs, sorted: [...pairs].sort((a, b) => a.physical - b.physical) };
+    });
+    const phases = ["Разделить", "Индексы", "Адреса", "MTE2", "MTE3", "ID 6"];
+    const frames = [
+      [0, "Два AIV делят пары позиций",
+        "В тайле 256 пар. Каждый AIV получает по 128 пар и свой диапазон строк в общем слоте."],
+      [1, "GetRealS2Idx читает значения sparse-списка",
+        "Позиция в списке определяет, откуда прочитать индекс. Значение индекса указывает логическую строку истории запроса C."],
+      [2, "GetKeyGmOffset находит физические строки в GM",
+        "После causal-проверки делим индекс на размер страницы 128. Частное индексирует block_table[C], остаток задаёт позицию внутри страницы."],
+      [3, "MTE2 читает первую пару в UB",
+        "Парная копия начинается с меньшего физического номера. Латент и RoPE читаются двумя командами DataCopyPad. В каждой области UB строки ложатся вплотную."],
+      [3, "Первый слот UB набирает пачку",
+        "В показанном полном тайле 16 пар заполняют 32 строки. У каждого AIV свои буферы и свои счётчики."],
+      [4, "MTE3 ставит первую пачку на запись в kvMergeGm",
+        "MTE3 дожидается готовности чтения по MTE2_MTE3. Латент и RoPE выгружаются в отдельные области одного слота GM с одинаковыми номерами строк тайла."],
+      [4, "Два слота UB позволяют перекрывать чтение и запись",
+        "Пока MTE3 выгружает слот UB 0, MTE2 может наполнять слот UB 1. Перед повторным заполнением UB 0 код ждёт MTE3_MTE2."],
+      [4, "Первые две пачки каждого AIV записаны",
+        "Переносы продолжаются по той же схеме. Для полного тайла у каждого AIV восемь пачек по 32 строки."],
+      [5, "Оба AIV сообщают о готовности по ID 6",
+        "Оба диапазона заполнены, а счётчики валидных строк записаны. Cube может начинать MM1 и читать собранный KV из GM в L1."]
+    ];
+    const finalStep = frames.length - 1;
+    const batchRange = (first) => `${first}–${first + batchSize - 1}`;
+    const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+    let step = 0;
+    let timer = null;
+
+    $("phases").innerHTML = phases.map((name, phase) =>
+      `<li class="phase"><button type="button" data-phase="${phase}">${name}</button></li>`
+    ).join("");
+    $("ribbon").innerHTML = Array.from({ length: tileSize / batchSize }, (_, index) =>
+      `<li class="unit-${Math.floor(index / batchesPerVector)}" title="Строки ${batchRange(index * batchSize)}" aria-label="Строки ${batchRange(index * batchSize)}"></li>`
+    ).join("");
+
+    function memoryBox(label, content, extraClass = "") {
+      return `<div class="memory-box ${extraClass}"><span class="memory-label">${label}</span><div class="rows">${content}</div></div>`;
+    }
+
+    function indicesView({ first, pairs }) {
+      return `<div class="pairs">${pairs.map(({ index, logical }) => `
+        <div class="pair"><span class="memory-label">Позиция ${sparseStart + first + index}</span>
+        <span class="chip ${index === 0 ? "first" : "second"}">индекс ${logical}</span></div>`
+      ).join("")}</div>`;
+    }
+
+    function addressesView({ first, pairs }) {
+      return `<div class="pairs">${pairs.map(({ index, logical, page, row, physicalPage, physical }) => `
+        <div class="pair"><span class="memory-label">Позиция ${sparseStart + first + index} → индекс ${logical}</span>
+        <code>${page} × ${pageSize} + ${row} = ${logical}</code>
+        <span class="formula">block_table[C][${page}] = ${physicalPage}</span>
+        <span class="formula">${physicalPage} × ${pageSize} + ${row} = <strong>${physical}</strong> · физ. строка</span></div>`
+      ).join("")}</div>
+      <p class="small transfer-note">Обе строки допустимы при границе <code>2049</code>. Физический номер строки общий для двух тензоров. В <code>key</code> смещение равно номеру строки × 512 элементов, в <code>key_rope</code> — номеру строки × 64.</p>`;
+    }
+
+    function pairCopy({ unit, sorted }) {
+      const gap = sorted[1].physical - sorted[0].physical - 1;
+      return planes.map(({ name, source, width }) => {
+        const token = (pair, role) => {
+          const key = `${unit}-${source}-${pair.index}`;
+          return `<span class="chip ${pair.index === 0 ? "first" : "second"} ${role === "to" ? "copy-target" : ""}"
+            data-${role}="${key}">${pair.physical}</span>`;
+        };
+        const before = `${token(sorted[0], "from")}<span class="gap">… ${gap} …</span>${token(sorted[1], "from")}`;
+        const after = sorted.map(pair => token(pair, "to")).join("");
+        return `<div class="copy-map">${memoryBox(`GM · ${source} · ${width * 2} Б/строка`, before)}
+          <span class="copy-arrow" aria-hidden="true">→</span>${memoryBox(`UB 0 · ${name}`, after)}</div>`;
+      }).join("") + `<p class="small transfer-note"><code>blockCount = 2</code> и <code>dstStride = 0</code> в каждой команде. Пропущено ${gap} строк GM. <code>srcStride</code> — ${gap * 512 * 2} Б для латента и ${gap * 64 * 2} Б для RoPE.</p>`;
+    }
+
+    function writeBatch({ unit, first }) {
+      return planes.map(({ name }) => {
+        const id = `${unit}-${name}`;
+        return `<div class="copy-map">
+          ${memoryBox(`UB 0 · ${name}`, `<span class="chip" data-from="${id}">32 строки</span>`)}
+          <span class="copy-arrow" aria-hidden="true">→</span>
+          ${memoryBox(`слот 1 · ${name}`, `<span class="chip copy-target" data-to="${id}">${batchRange(first)}</span>`)}
+        </div>`;
+      }).join("") + `<p class="small transfer-note"><code>начало + mte3Size = ${first} + 0</code>. После постановки записи <code>mte3Size = 32</code>.</p>`;
+    }
+
+    function laneContent(vector) {
+      const { unit, first } = vector;
+      switch (step) {
+        case 0:
+          return `<p><code>s2GmStartOffset = ${first}</code> · <code>s2GmLimit = ${first + rowsPerVector}</code></p>
+            <p class="small">Позиции sparse-списка ${sparseStart + first}–${sparseStart + first + rowsPerVector - 1}.</p>`;
+        case 1:
+          return indicesView(vector);
+        case 2:
+          return addressesView(vector);
+        case 3:
+          return pairCopy(vector);
+        case 4:
+          return `<div class="pairs">
+            ${memoryBox("UB 0 · латент", '<span class="chip">32 × 512 BF16</span>')}
+            ${memoryBox("UB 0 · RoPE", '<span class="chip">32 × 64 BF16</span>')}
+          </div><p class="small transfer-note"><code>mte2Size = 32</code> · <code>mte3Size = 0</code>. В UB накопилось 32 строки для выгрузки.</p>`;
+        case 5:
+          return writeBatch(vector);
+        case 6:
+          return `<div class="pairs">
+            ${memoryBox("MTE3 выгружает UB 0", `<span class="chip">${batchRange(first)}</span>`)}
+            ${memoryBox("MTE2 наполняет UB 1", `<span class="chip">${batchRange(first + batchSize)}</span>`)}
+          </div><p class="small transfer-note">Следующая пачка уйдёт с позиции <code>${first} + 32 = ${first + batchSize}</code> в каждой области GM.</p>`;
+        case 7:
+          return `<div class="pairs">
+            ${memoryBox("слот 1 · латент", `<span class="chip">${first}–${first + 2 * batchSize - 1}</span>`)}
+            ${memoryBox("слот 1 · RoPE", `<span class="chip">${first}–${first + 2 * batchSize - 1}</span>`)}
+          </div><p class="small transfer-note">Обе области получили по 64 строки. Следующие шесть пачек дополнят этот диапазон.</p>`;
+        case 8:
+          return `<p><code>kvMergeGm</code>, слот 1 · строки ${first}–${first + rowsPerVector - 1} записаны в латентную и RoPE-области.</p>
+            <p class="small"><code>kvValidSizeGm</code> для vector${unit} = ${rowsPerVector}.</p>
+            <p class="signal transfer-note"><span>Запись завершена</span><span>ID 6 → Cube</span></p>`;
+      }
+    }
+
+    function animateCopies() {
+      if (reducedMotion.matches) return;
+      const sources = new Map(Array.from($("lanes").querySelectorAll("[data-from]"),
+        (element) => [element.dataset.from, element.getBoundingClientRect()]));
+      for (const [index, target] of Array.from($("lanes").querySelectorAll("[data-to]")).entries()) {
+        const source = sources.get(target.dataset.to);
+        const end = target.getBoundingClientRect();
+        target.animate([
+          { transform: `translate(${source.x - end.x}px, ${source.y - end.y}px)`, opacity: .55 },
+          { transform: "translate(0, 0)", opacity: 1 }
+        ], { duration: 680, delay: (index % 2) * 90, easing: "ease-out", fill: "backwards" });
+      }
+    }
+
+    function render(animate = false) {
+      const [phase, title, explanation] = frames[step];
+      $("frame-title").textContent = title;
+      $("frame-text").textContent = explanation;
+      for (const button of $("phases").querySelectorAll("button")) {
+        if (Number(button.dataset.phase) === phase) button.setAttribute("aria-current", "step");
+        else button.removeAttribute("aria-current");
+      }
+      for (const [index, cell] of Array.from($("ribbon").children).entries()) {
+        const batch = index % batchesPerVector;
+        cell.classList.toggle("current", step >= 1 && step <= 6 && (batch === 0 || (step === 6 && batch === 1)));
+        cell.classList.toggle("written", step === finalStep || (step === 7 && batch < 2));
+      }
+      $("lanes").innerHTML = vectors.map((vector) => `<article class="lane unit-${vector.unit}">
+        <h3>vector${vector.unit}</h3>${laneContent(vector)}</article>`).join("");
+      if (animate) animateCopies();
+      $("cube-state").classList.toggle("ready", step === finalStep);
+      $("cube-state").textContent = step === finalStep
+        ? "MM1 может читать готовый слот. Латент [512, 512], RoPE [512, 64]."
+        : "Cube ждёт ID 6 от обоих AIV.";
+      $("progress").value = step;
+      $("progress").setAttribute("aria-valuetext", `Шаг ${step + 1} из ${frames.length}`);
+      $("counter").textContent = `Шаг ${step + 1} / ${frames.length}`;
+      $("prev").disabled = step === 0;
+      $("next").disabled = step === finalStep;
+      $("play").textContent = timer === null ? "Воспроизвести" : "Пауза";
+    }
+
+    function stopPlayback() {
+      clearInterval(timer);
+      timer = null;
+    }
+
+    function seek(index) {
+      stopPlayback();
+      step = Math.max(0, Math.min(index, finalStep));
+      render(true);
+    }
+
+    $("phases").addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-phase]");
+      if (button) seek(frames.findIndex(([phase]) => phase === Number(button.dataset.phase)));
+    });
+    $("prev").addEventListener("click", () => seek(step - 1));
+    $("next").addEventListener("click", () => seek(step + 1));
+    $("restart").addEventListener("click", () => seek(0));
+    $("progress").addEventListener("input", (event) => seek(Number(event.target.value)));
+    $("play").addEventListener("click", () => {
+      if (timer !== null) {
+        stopPlayback();
+      } else {
+        if (step === finalStep) step = 0;
+        timer = setInterval(() => {
+          step += 1;
+          if (step === finalStep) stopPlayback();
+          render(true);
+        }, 3300);
+      }
+      render();
+    });
+
+    render();
+  </script>
+</body>
+</html>
